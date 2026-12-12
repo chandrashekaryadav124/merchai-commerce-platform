@@ -116,28 +116,6 @@ export interface AIListingResponse {
   key_highlights?: string[];
 }
 
-export interface AIShoppingAssistantResponse {
-  summary?: string;
-  assistant_response?: string;
-  intent?: string;
-  recommended_filters?: {
-    max_price?: number;
-    location?: string;
-    min_rating?: number;
-  };
-  suggested_cart?: {
-    product_id: string;
-    name: string;
-    store_name: string;
-    price: number;
-    quantity: number;
-    image: string | null;
-    rating: number;
-  }[];
-  total_price?: number;
-  ai_advice?: string;
-}
-
 export interface AISellerAdvisorResponse {
   seller_id: string;
   question: string;
@@ -619,31 +597,43 @@ export interface OrderPlacementPayload {
 
 export type ChatRole = 'user' | 'assistant' | 'system';
 
-export interface OrderStatusCardData {
-  order_id: string;
-  order_date?: string;
-  order_status: string;
-  shipping_method?: string;
-  delivery_city?: string;
-  final_amount?: number;
-  recipient_name?: string;
-}
-
-export interface TicketCreatedCardData {
-  ticket_id: string;
-  issue_type: string;
-  status: string;
-  created_at: string;
-  message: string;
-}
+export type ChatSource =
+  | string
+  | {
+      title?: string;
+      source?: string;
+      document?: string;
+      content?: string;
+      snippet?: string;
+      score?: number;
+      similarity?: number;
+      page?: number | string;
+      table?: string;
+      [key: string]: unknown;
+    };
 
 export interface ChatConversationResponse {
-  reply: string;
-  intent: 'product_discovery' | 'order_tracking' | 'policy_faq' | 'support_escalation' | 'general';
-  suggested_actions?: string[];
-  recommended_products?: Product[];
-  order_status_card?: OrderStatusCardData | null;
-  ticket_created?: TicketCreatedCardData | null;
+  question: string;
+  answer: string;
+  reply?: string;
+  role: string;
+  session_id?: string | null;
+  sources?: ChatSource[];
+  found_context?: boolean;
+  retrieval_time?: number | null;
+  generation_time?: number | null;
+  response_time?: number | null;
+  intent?: string;
+}
+
+export interface ChatConversationSummary {
+  session_id: string;
+  title?: string;
+  created_at?: string;
+  updated_at?: string;
+  is_archived?: boolean;
+  message_count?: number;
+  role?: string;
 }
 
 export interface ChatMessage {
@@ -652,10 +642,26 @@ export interface ChatMessage {
   content: string;
   timestamp?: string;
   intent?: string;
-  recommended_products?: Product[];
-  order_status_card?: OrderStatusCardData | null;
-  ticket_created?: TicketCreatedCardData | null;
-  suggested_actions?: string[];
+  sources?: ChatSource[];
+  found_context?: boolean;
+  retrieval_time?: number | null;
+  generation_time?: number | null;
+  response_time?: number | null;
+  userRole?: string;
+}
+
+export interface Phase2HealthStatus {
+  service: string;
+  reachable: boolean;
+  status_code?: number | null;
+  health?: Record<string, any> | null;
+  auth_test?: {
+    ok: boolean;
+    status_code?: number | null;
+    detail?: Record<string, any> | null;
+  } | null;
+  latency_ms?: number | null;
+  detail?: string | null;
 }
 
 // =====================================================================

@@ -57,24 +57,13 @@ export function App() {
   const [cart, setCart] = useState<CartItem[]>([]);
   const [isCartOpen, setIsCartOpen] = useState<boolean>(false);
   const [isAIOpen, setIsAIOpen] = useState<boolean>(false);
+  const [pendingAIPrompt, setPendingAIPrompt] = useState<string | null>(null);
   
   // Auth state
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
   const [apiOnline, setApiOnline] = useState<boolean>(false);
   const [pendingCartProduct, setPendingCartProduct] = useState<{ product: Product; quantity: number } | null>(null);
-
-  // Authoritative Customer Chatbot authorization: Only customer accounts or guests on customer storefront can access
-  const isCustomerChatbotAuthorized =
-    currentView === 'CUSTOMER' &&
-    (!currentUser || (currentUser.role && currentUser.role.toLowerCase() === 'customer'));
-
-  // Automatically close chatbot if active view or user role becomes unauthorized
-  useEffect(() => {
-    if (!isCustomerChatbotAuthorized && isAIOpen) {
-      setIsAIOpen(false);
-    }
-  }, [isCustomerChatbotAuthorized, isAIOpen]);
 
   useEffect(() => {
     // Check API backend health status
@@ -425,8 +414,11 @@ export function App() {
                     setCart={setCart}
                     isCartOpen={isCartOpen}
                     setIsCartOpen={setIsCartOpen}
-                    isAIOpen={false}
                     setIsAIOpen={setIsAIOpen}
+                    onOpenAIWithPrompt={(prompt) => {
+                      setPendingAIPrompt(prompt);
+                      setIsAIOpen(true);
+                    }}
                     currentUser={currentUser}
                     onOpenAuth={() => setIsAuthOpen(true)}
                     sidebarSubTab={activeSubItem}
@@ -518,18 +510,15 @@ export function App() {
         onLoginSuccess={handleLoginSuccess}
       />
 
-      {/* AI ASSISTANT WIDGET */}
-      {isCustomerChatbotAuthorized && (
-        <AIChatbotWidget
-          isOpen={isAIOpen}
-          onToggle={() => setIsAIOpen((prev) => !prev)}
-          currentUser={currentUser}
-          onOpenAuth={() => setIsAuthOpen(true)}
-          onAddToCart={handleAddToCart}
-          onOpenCart={() => setIsCartOpen(true)}
-          currentRole={activeRole}
-        />
-      )}
+      {/* AI ASSISTANT WIDGET (Role-Based Hybrid RAG for Guest & All Verified Roles) */}
+      <AIChatbotWidget
+        isOpen={isAIOpen}
+        onToggle={() => setIsAIOpen((prev) => !prev)}
+        currentUser={currentUser}
+        onOpenAuth={() => setIsAuthOpen(true)}
+        pendingPrompt={pendingAIPrompt}
+        onClearPendingPrompt={() => setPendingAIPrompt(null)}
+      />
     </div>
   );
 }

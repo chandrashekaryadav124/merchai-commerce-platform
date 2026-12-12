@@ -119,6 +119,11 @@ def get_my_seller_profile(
     current_user: AppUser = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    if (current_user.role or "").strip().lower() not in ("seller", "customer"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied. Seller profile endpoints are restricted to seller accounts and onboarding applicants.",
+        )
     seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
     if not seller:
         raise HTTPException(
@@ -132,6 +137,11 @@ def get_my_seller_stores(
     current_user: AppUser = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    if (current_user.role or "").strip().lower() not in ("seller", "customer"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied. Storefront endpoints are restricted to seller accounts and onboarding applicants.",
+        )
     stores = db.query(Seller).filter(Seller.user_id == current_user.user_id).all()
     return stores
 
@@ -973,6 +983,11 @@ def get_my_permitted_categories(
     current_user: AppUser = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    if (current_user.role or "").strip().lower() not in ("seller", "customer"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied. Seller category settings are restricted to seller accounts and onboarding applicants.",
+        )
     seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
     store_type = seller.store_type if seller and seller.store_type else DEFAULT_STORE_TYPE
     return get_permitted_categories(store_type)
@@ -986,15 +1001,9 @@ def get_all_store_type_categories():
 
 @router.get("/me/analytics", response_model=SellerAnalyticsResponse)
 def get_my_seller_analytics(
-    current_user: AppUser = Depends(get_current_user),
+    seller: Seller = Depends(get_current_approved_seller),
     db: Session = Depends(get_db)
 ):
-    seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-    if not seller:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No registered seller storefront associated with this account."
-        )
 
     # 1. Product count and inventory status breakdown
     seller_products = db.query(SellerProduct).filter(SellerProduct.seller_id == seller.seller_id).all()
@@ -1088,12 +1097,9 @@ def get_my_seller_analytics(
 
 @router.get("/me/financial-analytics", response_model=SellerFinancialAnalyticsResponse)
 def get_my_seller_financial_analytics(
-    current_user: AppUser = Depends(get_current_user),
+    seller: Seller = Depends(get_current_approved_seller),
     db: Session = Depends(get_db)
 ):
-    seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-    if not seller:
-        raise HTTPException(status_code=404, detail="Seller storefront not found.")
 
     seller_orders = db.query(SellerOrder).filter(SellerOrder.seller_id == seller.seller_id).all()
     total_orders = len(seller_orders)
@@ -1196,12 +1202,9 @@ def get_my_seller_financial_analytics(
 
 @router.get("/me/transactions", response_model=List[SellerTransactionItem])
 def get_my_seller_transactions(
-    current_user: AppUser = Depends(get_current_user),
+    seller: Seller = Depends(get_current_approved_seller),
     db: Session = Depends(get_db)
 ):
-    seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-    if not seller:
-        raise HTTPException(status_code=404, detail="Seller storefront not found.")
 
     seller_orders = db.query(SellerOrder).filter(SellerOrder.seller_id == seller.seller_id).order_by(desc(SellerOrder.created_at)).all()
 
@@ -1250,12 +1253,9 @@ def get_my_seller_transactions(
 @router.get("/me/sales-trend", response_model=List[SellerSalesTrendPoint])
 def get_my_seller_sales_trend(
     timeframe: str = "daily",  # daily, weekly, monthly
-    current_user: AppUser = Depends(get_current_user),
+    seller: Seller = Depends(get_current_approved_seller),
     db: Session = Depends(get_db)
 ):
-    seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-    if not seller:
-        raise HTTPException(status_code=404, detail="Seller storefront not found.")
 
     orders = db.query(SellerOrder).filter(
         SellerOrder.seller_id == seller.seller_id,
@@ -1292,12 +1292,9 @@ def get_my_seller_sales_trend(
 
 @router.get("/me/category-performance", response_model=List[SellerCategoryPerformanceItem])
 def get_my_seller_category_performance(
-    current_user: AppUser = Depends(get_current_user),
+    seller: Seller = Depends(get_current_approved_seller),
     db: Session = Depends(get_db)
 ):
-    seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-    if not seller:
-        raise HTTPException(status_code=404, detail="Seller storefront not found.")
 
     results = db.query(
         Product.category.label("category"),
@@ -1324,12 +1321,9 @@ def get_my_seller_category_performance(
 
 @router.get("/me/payment-distribution", response_model=List[SellerPaymentMethodDistributionItem])
 def get_my_seller_payment_distribution(
-    current_user: AppUser = Depends(get_current_user),
+    seller: Seller = Depends(get_current_approved_seller),
     db: Session = Depends(get_db)
 ):
-    seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-    if not seller:
-        raise HTTPException(status_code=404, detail="Seller storefront not found.")
 
     seller_orders = db.query(SellerOrder).filter(SellerOrder.seller_id == seller.seller_id).all()
     if not seller_orders:
@@ -1370,12 +1364,9 @@ def get_my_seller_payment_distribution(
 
 @router.get("/me/order-status-distribution", response_model=List[SellerOrderStatusCount])
 def get_my_seller_order_status_distribution(
-    current_user: AppUser = Depends(get_current_user),
+    seller: Seller = Depends(get_current_approved_seller),
     db: Session = Depends(get_db)
 ):
-    seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-    if not seller:
-        raise HTTPException(status_code=404, detail="Seller storefront not found.")
 
     total = db.query(func.count(SellerOrder.seller_order_id)).filter(SellerOrder.seller_id == seller.seller_id).scalar() or 0
     if total == 0:
@@ -1402,12 +1393,9 @@ def get_my_seller_order_status_distribution(
 @router.get("/me/top-products", response_model=List[SellerTopProduct])
 def get_my_seller_top_products(
     limit: int = 10,
-    current_user: AppUser = Depends(get_current_user),
+    seller: Seller = Depends(get_current_approved_seller),
     db: Session = Depends(get_db)
 ):
-    seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-    if not seller:
-        raise HTTPException(status_code=404, detail="Seller storefront not found.")
 
     results = db.query(
         SellerOrderItem.product_id,
@@ -1446,12 +1434,9 @@ def get_my_seller_top_products(
 @router.get("/me/reviews", response_model=List[SellerCustomerReview])
 def get_my_seller_reviews(
     limit: int = 20,
-    current_user: AppUser = Depends(get_current_user),
+    seller: Seller = Depends(get_current_approved_seller),
     db: Session = Depends(get_db)
 ):
-    seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-    if not seller:
-        raise HTTPException(status_code=404, detail="Seller storefront not found.")
 
     seller_products = db.query(SellerProduct.product_id).filter(SellerProduct.seller_id == seller.seller_id).all()
     product_ids = [p[0] for p in seller_products if p[0]]

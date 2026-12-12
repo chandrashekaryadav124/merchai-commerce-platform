@@ -97,8 +97,8 @@ export function Header({
 
         {/* Right Actions: Dev role switcher, Cart, Health, Auth */}
         <div className="flex items-center gap-2 sm:gap-3">
-          {/* Quick Role Switcher (Enabled in Dev Preview or for Admin) */}
-          {(isDevPreview || currentUser?.role?.toUpperCase() === 'ADMIN') && (
+          {/* Quick Role Switcher (Strict Dev Preview Only — never overrides backend JWT RBAC) */}
+          {isDevPreview && (
             <div className="hidden sm:flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-[11px] font-semibold text-slate-600">
               {(['CUSTOMER', 'SELLER', 'OPERATIONS', 'SUPPORT', 'ADMIN'] as UserRole[]).map((r) => (
                 <button
@@ -116,8 +116,8 @@ export function Header({
             </div>
           )}
 
-          {/* Become Seller CTA button if customer */}
-          {currentRole === 'CUSTOMER' && !currentUser?.role?.includes('seller') && (
+          {/* Become Seller CTA button for guests / customers */}
+          {currentRole === 'CUSTOMER' && (!currentUser || currentUser.role?.toLowerCase() === 'customer') && (
             <button
               onClick={onOpenBecomeSeller}
               className="hidden xl:inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold transition shadow-xs"

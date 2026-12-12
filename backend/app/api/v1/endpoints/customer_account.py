@@ -39,7 +39,7 @@ router = APIRouter()
 
 @router.get("/profile", response_model=CustomerProfileResponse)
 def get_customer_profile(
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -50,7 +50,7 @@ def get_customer_profile(
 
 @router.get("/summary", response_model=AccountSummaryResponse)
 def get_account_summary(
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -60,7 +60,7 @@ def get_account_summary(
 
 @router.get("/financial-overview", response_model=CustomerFinancialOverviewResponse)
 def get_customer_financial_overview(
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -70,7 +70,7 @@ def get_customer_financial_overview(
 
 @router.get("/spending-trend", response_model=List[CustomerSpendingTrendPoint])
 def get_customer_spending_trend(
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -83,7 +83,7 @@ def get_customer_orders(
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=10, ge=1, le=100),
     status_filter: Optional[str] = None,
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -94,7 +94,7 @@ def get_customer_orders(
 @router.get("/orders/{order_id}", response_model=OrderDetailResponse)
 def get_customer_order_detail(
     order_id: str,
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -108,7 +108,7 @@ def get_customer_order_detail(
 
 @router.get("/shipments", response_model=List[ShipmentTrackingResponse])
 def get_customer_shipments(
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -122,7 +122,7 @@ def get_customer_payments(
     method_filter: Optional[str] = None,
     limit: int = Query(default=100, le=200),
     offset: int = Query(default=0, ge=0),
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -139,7 +139,7 @@ def get_customer_payments(
 
 @router.get("/returns", response_model=List[ReturnRefundResponse])
 def get_customer_returns(
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -149,7 +149,7 @@ def get_customer_returns(
 
 @router.get("/reviews", response_model=List[CustomerReviewResponse])
 def get_customer_reviews(
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -160,7 +160,7 @@ def get_customer_reviews(
 @router.post("/reviews", response_model=CustomerReviewResponse)
 def create_customer_review(
     req: CreateReviewRequest,
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -170,7 +170,7 @@ def create_customer_review(
 
 @router.get("/tickets", response_model=List[SupportTicketResponse])
 def get_customer_tickets(
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -181,7 +181,7 @@ def get_customer_tickets(
 @router.post("/tickets", response_model=SupportTicketResponse)
 def create_customer_ticket(
     req: CreateSupportTicketRequest,
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """

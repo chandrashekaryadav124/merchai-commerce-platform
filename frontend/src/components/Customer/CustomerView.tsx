@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import type { Category, Product, CartItem, User, CustomerAddress, CheckoutSummary } from '../../types';
 import {
   fetchCategories,
@@ -66,13 +66,18 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
   onOpenAuth,
   sidebarSubTab
 }) => {
+  const PAGE_SIZE = 24;
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
+  const [totalProducts, setTotalProducts] = useState<number>(0);
+  const [allCatalogTotal, setAllCatalogTotal] = useState<number | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<number | null>(null);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [modalQuantity, setModalQuantity] = useState<number>(1);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [sortBy, setSortBy] = useState<'featured' | 'price_asc' | 'price_desc' | 'rating'>('featured');
+  const catalogRequestIdRef = useRef<number>(0);
 
   // Multi-step checkout states
   const [checkoutStep, setCheckoutStep] = useState<'cart' | 'address' | 'summary' | 'confirmed'>('cart');
@@ -97,24 +102,51 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
   const [orderSuccessMsg, setOrderSuccessMsg] = useState<string | null>(null);
 
   useEffect(() => {
+    const requestId = ++catalogRequestIdRef.current;
     async function loadData() {
       setLoading(true);
+      setLoadingMore(false);
       try {
         const catObj = categories.find((c) => c.id === selectedCategory);
-        const [cats, prods] = await Promise.all([
+        const catName = catObj?.name || undefined;
+        const cleanSearch = searchTerm || undefined;
+
+        const [cats, prodsRes, unfilteredMeta] = await Promise.all([
           fetchCategories(),
-          fetchProducts({ category: catObj?.name || undefined, search: searchTerm || undefined }),
+          fetchProducts({
+            category: catName,
+            search: cleanSearch,
+            limit: PAGE_SIZE,
+            offset: 0,
+            sort: sortBy,
+          }),
+          allCatalogTotal === null && (catName || cleanSearch)
+            ? fetchProducts({ limit: 1, offset: 0 })
+            : Promise.resolve(null),
         ]);
+
+        if (requestId !== catalogRequestIdRef.current) return;
+
         setCategories(cats);
-        setProducts(prods);
+        setProducts(prodsRes.items);
+        setTotalProducts(prodsRes.total);
+        if (!catName && !cleanSearch) {
+          setAllCatalogTotal(prodsRes.total);
+        } else if (unfilteredMeta) {
+          setAllCatalogTotal(unfilteredMeta.total);
+        }
       } catch (err) {
-        console.error('Data load error:', err);
+        if (requestId === catalogRequestIdRef.current) {
+          console.error('Data load error:', err);
+        }
       } finally {
-        setLoading(false);
+        if (requestId === catalogRequestIdRef.current) {
+          setLoading(false);
+        }
       }
     }
     loadData();
-  }, [selectedCategory, searchTerm]);
+  }, [selectedCategory, searchTerm, sortBy]);
 
   // Sync authenticated user's cart from database
   useEffect(() => {
@@ -145,28 +177,41 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
     }
   }, [currentUser]);
 
-  // Client-side sorting on authentic product records
-  const sortedProducts = useMemo(() => {
-    const list = [...products];
-    if (sortBy === 'price_asc') {
-      return list.sort((a, b) => {
-        const pA = a.discount_price || a.selling_price || a.price || a.base_price || 0;
-        const pB = b.discount_price || b.selling_price || b.price || b.base_price || 0;
-        return pA - pB;
+  const handleLoadMore = async () => {
+    if (loading || loadingMore || products.length >= totalProducts) return;
+    const requestId = catalogRequestIdRef.current;
+    setLoadingMore(true);
+    try {
+      const catObj = categories.find((c) => c.id === selectedCategory);
+      const res = await fetchProducts({
+        category: catObj?.name || undefined,
+        search: searchTerm || undefined,
+        limit: PAGE_SIZE,
+        offset: products.length,
+        sort: sortBy,
       });
-    }
-    if (sortBy === 'price_desc') {
-      return list.sort((a, b) => {
-        const pA = a.discount_price || a.selling_price || a.price || a.base_price || 0;
-        const pB = b.discount_price || b.selling_price || b.price || b.base_price || 0;
-        return pB - pA;
+
+      if (requestId !== catalogRequestIdRef.current) return;
+
+      setProducts((prev) => {
+        const seen = new Set(prev.map((item) => item.product_id || item.id));
+        const nextItems = res.items.filter((item) => {
+          const key = item.product_id || item.id;
+          if (!key || seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+        return [...prev, ...nextItems];
       });
+      setTotalProducts(res.total);
+    } catch (err) {
+      console.error('Load more products error:', err);
+    } finally {
+      if (requestId === catalogRequestIdRef.current) {
+        setLoadingMore(false);
+      }
     }
-    if (sortBy === 'rating') {
-      return list.sort((a, b) => (b.rating_avg || 0) - (a.rating_avg || 0));
-    }
-    return list;
-  }, [products, sortBy]);
+  };
 
   const handleAddToCart = async (product: Product, quantity = 1) => {
     // 1. Enforce login before adding to cart
@@ -551,7 +596,7 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
                       : 'bg-white text-[#667085] border border-[#DCEAF0] hover:text-[#14213D] hover:border-[#567C8D]'
                   }`}
                 >
-                  All Categories ({products.length})
+                  All Categories ({allCatalogTotal ?? totalProducts})
                 </button>
 
                 {categories.map((cat) => (
@@ -586,6 +631,21 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
               </div>
 
             </div>
+            <div className="flex items-center justify-between text-xs text-[#667085] pt-1">
+              <span>
+                {loading
+                  ? 'Loading catalog...'
+                  : `Showing ${products.length.toLocaleString('en-IN')} of ${totalProducts.toLocaleString('en-IN')} products`}
+              </span>
+              {selectedCategory !== null && (
+                <button
+                  onClick={() => setSelectedCategory(null)}
+                  className="text-[#567C8D] hover:text-[#14213D] font-semibold cursor-pointer"
+                >
+                  Clear category filter
+                </button>
+              )}
+            </div>
           </div>
 
           {/* PRODUCT CATALOG GRID */}
@@ -600,7 +660,7 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
                 </div>
               ))}
             </div>
-          ) : sortedProducts.length === 0 ? (
+          ) : products.length === 0 ? (
             <div className="py-20 text-center bg-white rounded-3xl border border-[#DCEAF0] p-8 space-y-4 max-w-xl mx-auto shadow-xs">
               <ShoppingBag className="w-12 h-12 mx-auto text-[#567C8D]/60" />
               <h3 className="text-base font-bold text-[#14213D]">No products found</h3>
@@ -619,8 +679,9 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
               )}
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-              {sortedProducts.map((product) => {
+            <div className="space-y-8">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+                {products.map((product) => {
                 const originalPrice = product.base_price || product.price || 0;
                 const sellingPrice = product.selling_price || originalPrice;
                 const hasDiscount = Boolean(
@@ -734,6 +795,25 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
                   </div>
                 );
               })}
+              </div>
+
+              {products.length < totalProducts && (
+                <div className="flex flex-col items-center justify-center gap-2 pt-2">
+                  <p className="text-xs text-[#667085]">
+                    Showing {products.length.toLocaleString('en-IN')} of {totalProducts.toLocaleString('en-IN')} products
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleLoadMore}
+                    disabled={loadingMore}
+                    className="px-6 py-2.5 bg-[#14213D] hover:bg-[#0B132B] text-white rounded-xl text-xs font-bold transition shadow-sm disabled:opacity-60 cursor-pointer"
+                  >
+                    {loadingMore
+                      ? 'Loading more products...'
+                      : `Load More (${Math.min(PAGE_SIZE, totalProducts - products.length)} more)`}
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

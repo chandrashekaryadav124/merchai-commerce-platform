@@ -1,6 +1,7 @@
 import uuid
 from typing import List, Dict, Any, Optional
 from datetime import datetime
+from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_
 from app.models.users import AppUser
@@ -586,13 +587,24 @@ def create_customer_ticket_service(db: Session, current_user: AppUser, req: Crea
     customer_ids = resolve_customer_ids(db, current_user)
     cust_id = customer_ids[0] if customer_ids else current_user.user_id
 
+    clean_order_id = req.order_id.strip() if req.order_id and req.order_id.strip() else None
+    if clean_order_id:
+        order = db.query(Order).filter(Order.order_id == clean_order_id).first()
+        if not order:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
+        if order.customer_id not in customer_ids:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied. You can only submit support tickets for your own orders.",
+            )
+
     new_tkt_id = f"TKT{uuid.uuid4().hex[:7].upper()}"
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     tkt = SupportTicket(
         ticket_id=new_tkt_id,
         customer_id=cust_id,
-        order_id=req.order_id,
+        order_id=clean_order_id,
         issue_type=req.issue_type,
         customer_message=req.customer_message,
         resolution_guidance="Ticket submitted successfully. Support team will review shortly.",

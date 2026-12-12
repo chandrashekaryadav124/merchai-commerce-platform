@@ -292,19 +292,30 @@ export async function createCustomerAccountTicket(payload: {
 export const NEUTRAL_PRODUCT_PLACEHOLDER =
   'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="600" height="400" viewBox="0 0 600 400" fill="none"><rect width="600" height="400" fill="%23FAF9F6"/><rect x="20" y="20" width="560" height="360" rx="16" fill="%23FFFFFF" stroke="%23DCEAF0" stroke-width="2" stroke-dasharray="6 6"/><circle cx="300" cy="180" r="32" fill="%23DCEAF0"/><path d="M288 180l8 8 16-16" stroke="%23567C8D" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><text x="300" y="245" font-family="system-ui, sans-serif" font-size="13" font-weight="700" fill="%23567C8D" text-anchor="middle">MERCHAI VERIFIED PRODUCT</text><text x="300" y="268" font-family="system-ui, sans-serif" font-size="11" font-weight="500" fill="%23667085" text-anchor="middle">Image Dispatch Pending from Merchant</text></svg>';
 
-export async function fetchProducts(params?: {
+export interface FetchProductsParams {
   category?: string;
   search?: string;
   min_price?: number;
   max_price?: number;
   limit?: number;
-}): Promise<Product[]> {
+  offset?: number;
+  sort?: 'featured' | 'price_asc' | 'price_desc' | 'rating';
+}
+
+export interface PaginatedProductsResponse {
+  total: number;
+  items: Product[];
+}
+
+export async function fetchProducts(params?: FetchProductsParams): Promise<PaginatedProductsResponse> {
   const query = new URLSearchParams();
   if (params?.category) query.append('category', params.category);
   if (params?.search) query.append('search', params.search);
-  if (params?.min_price) query.append('min_price', params.min_price.toString());
-  if (params?.max_price) query.append('max_price', params.max_price.toString());
-  if (params?.limit) query.append('limit', params.limit.toString());
+  if (params?.min_price !== undefined) query.append('min_price', params.min_price.toString());
+  if (params?.max_price !== undefined) query.append('max_price', params.max_price.toString());
+  if (params?.limit !== undefined) query.append('limit', params.limit.toString());
+  if (params?.offset !== undefined) query.append('offset', params.offset.toString());
+  if (params?.sort) query.append('sort', params.sort);
 
   const res = await fetch(`${API_BASE}/products?${query.toString()}`);
   if (!res.ok) throw new Error('Failed to fetch products');
@@ -333,7 +344,10 @@ export async function fetchProducts(params?: {
       image_url: resolvedImages[0]
     };
   });
-  return items;
+  return {
+    total: typeof data.total === 'number' ? data.total : items.length,
+    items
+  };
 }
 
 export async function fetchProductDetails(productId: string): Promise<Product> {

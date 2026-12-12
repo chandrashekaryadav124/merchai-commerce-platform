@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import type {
   Store,
   DemandForecastItem,
@@ -84,7 +84,8 @@ import {
   Archive,
   PauseCircle,
   PlayCircle,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Link2
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -189,6 +190,11 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
   const [formDescription, setFormDescription] = useState<string>('');
   const [formImages, setFormImages] = useState<string[]>([]);
   const [formPrimaryIndex, setFormPrimaryIndex] = useState<number>(0);
+  const [externalImageUrl, setExternalImageUrl] = useState<string>('');
+  const [editImagesLoading, setEditImagesLoading] = useState<boolean>(false);
+  const [imagesHydrated, setImagesHydrated] = useState<boolean>(true);
+  const [brokenPreviewIndices, setBrokenPreviewIndices] = useState<Record<number, boolean>>({});
+  const editRequestIdRef = useRef<number>(0);
   const [uploadingImages, setUploadingImages] = useState<boolean>(false);
   const [imageUploadError, setImageUploadError] = useState<string | null>(null);
   const [formSubmitting, setFormSubmitting] = useState<boolean>(false);
@@ -325,6 +331,7 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
   };
 
   const handleOpenAddProduct = () => {
+    editRequestIdRef.current += 1;
     setModalMode('ADD');
     setFormProductId(null);
     setFormName('');
@@ -340,12 +347,17 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
     setFormDescription('');
     setFormImages([]);
     setFormPrimaryIndex(0);
+    setExternalImageUrl('');
+    setEditImagesLoading(false);
+    setImagesHydrated(true);
+    setBrokenPreviewIndices({});
     setFormError(null);
     setImageUploadError(null);
     setShowProductModal(true);
   };
 
-  const handleOpenEditProduct = (p: any) => {
+  const handleOpenEditProduct = async (p: any) => {
+    const reqId = ++editRequestIdRef.current;
     setModalMode('EDIT');
     setFormProductId(p.product_id);
     setFormName(p.product_name || '');
@@ -359,11 +371,59 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
     setFormThreshold(String(p.low_stock_threshold ?? 10));
     setFormStatus(p.listing_status || 'active');
     setFormDescription(p.description || '');
-    setFormImages(p.image_url ? [p.image_url] : []);
+    setFormImages([]);
     setFormPrimaryIndex(0);
+    setExternalImageUrl('');
+    setEditImagesLoading(true);
+    setImagesHydrated(false);
+    setBrokenPreviewIndices({});
     setFormError(null);
     setImageUploadError(null);
     setShowProductModal(true);
+
+    try {
+      const detail = await fetchSellerProductDetail(p.product_id);
+      if (editRequestIdRef.current !== reqId) return;
+
+      setFormName(detail.product_name || p.product_name || '');
+      if (detail.category) setFormCategory(detail.category);
+      setFormSubcategory(detail.subcategory || '');
+      setFormBrand(detail.brand || selectedStore?.store_name || '');
+      setFormSku(detail.sku || '');
+      setFormPrice(String(detail.selling_price ?? p.selling_price ?? ''));
+      setFormDiscountPrice(detail.discount_price != null ? String(detail.discount_price) : '');
+      setFormStock(String(detail.stock_quantity ?? p.stock_quantity ?? 0));
+      setFormThreshold(String(detail.low_stock_threshold ?? 10));
+      setFormStatus(detail.listing_status || 'active');
+      setFormDescription(detail.description || '');
+
+      const validItems = (detail.images || []).filter(
+        (img) => Boolean(img.image_url && img.image_url.trim())
+      ).slice(0, 5);
+      const loadedUrls = validItems.map((img) => img.image_url.trim());
+
+      let resolvedPrimaryIdx = validItems.findIndex((img) => img.is_primary);
+      if (resolvedPrimaryIdx < 0 && detail.primary_image_url) {
+        resolvedPrimaryIdx = loadedUrls.indexOf(detail.primary_image_url.trim());
+      }
+      if (resolvedPrimaryIdx < 0) {
+        resolvedPrimaryIdx = 0;
+      }
+
+      setFormImages(loadedUrls);
+      setFormPrimaryIndex(loadedUrls.length > 0 ? resolvedPrimaryIdx : 0);
+      setImagesHydrated(true);
+    } catch (err: any) {
+      if (editRequestIdRef.current !== reqId) return;
+      setImagesHydrated(false);
+      setImageUploadError(
+        err?.message || 'Unable to load existing gallery images. Saving metadata will preserve existing images unchanged.'
+      );
+    } finally {
+      if (editRequestIdRef.current === reqId) {
+        setEditImagesLoading(false);
+      }
+    }
   };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -372,6 +432,7 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
 
     if (formImages.length + files.length > 5) {
       setImageUploadError('A maximum of 5 images are permitted per product listing.');
+      e.target.value = '';
       return;
     }
 
@@ -380,22 +441,58 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
     try {
       const fileList = Array.from(files);
       const results = await uploadSellerProductImages(fileList);
-      const newUrls = results.map((r) => r.url);
-      setFormImages((prev) => [...prev, ...newUrls]);
+      const newUrls = results.map((r) => r.url).filter(Boolean);
+      setFormImages((prev) => [...prev, ...newUrls].slice(0, 5));
     } catch (err: any) {
       setImageUploadError(err.message || 'Image upload failed. Ensure format is JPEG, PNG, or WebP (max 5MB).');
     } finally {
       setUploadingImages(false);
-      // Reset input value
       e.target.value = '';
     }
   };
 
-  const handleRemoveImage = (indexToRemove: number) => {
-    setFormImages((prev) => prev.filter((_, idx) => idx !== indexToRemove));
-    if (formPrimaryIndex >= indexToRemove && formPrimaryIndex > 0) {
-      setFormPrimaryIndex((prev) => prev - 1);
+  const handleAddExternalImageUrl = () => {
+    const trimmed = externalImageUrl.trim();
+    if (!trimmed) {
+      setImageUploadError('Please enter an image URL.');
+      return;
     }
+    if (formImages.length >= 5) {
+      setImageUploadError('A maximum of 5 images are permitted per product listing.');
+      return;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        setImageUploadError('Image URL must start with http:// or https://.');
+        return;
+      }
+    } catch {
+      setImageUploadError('Please enter a valid http:// or https:// image URL.');
+      return;
+    }
+    if (formImages.includes(trimmed)) {
+      setImageUploadError('This image URL is already added to the listing.');
+      return;
+    }
+
+    setImageUploadError(null);
+    setFormImages((prev) => [...prev, trimmed].slice(0, 5));
+    setExternalImageUrl('');
+  };
+
+  const handleRemoveImage = (indexToRemove: number) => {
+    setFormImages((prev) => {
+      const next = prev.filter((_, idx) => idx !== indexToRemove);
+      setFormPrimaryIndex((currPrimary) => {
+        if (next.length === 0) return 0;
+        if (currPrimary === indexToRemove) return 0;
+        if (currPrimary > indexToRemove) return currPrimary - 1;
+        return currPrimary;
+      });
+      return next;
+    });
+    setBrokenPreviewIndices({});
   };
 
   const handleSetPrimaryImage = (index: number) => {
@@ -404,6 +501,10 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
 
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (editImagesLoading) {
+      setFormError('Please wait for existing product details to finish loading.');
+      return;
+    }
     if (!formName.trim()) {
       setFormError('Product title is required.');
       return;
@@ -418,6 +519,12 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
       setFormError('Stock quantity cannot be negative.');
       return;
     }
+
+    const cappedImages = formImages.map((u) => u.trim()).filter(Boolean).slice(0, 5);
+    const safePrimaryIndex =
+      cappedImages.length > 0
+        ? Math.min(Math.max(0, formPrimaryIndex), cappedImages.length - 1)
+        : 0;
 
     setFormSubmitting(true);
     setFormError(null);
@@ -435,8 +542,8 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
           low_stock_threshold: parseInt(formThreshold, 10) || 10,
           listing_status: formStatus,
           description: formDescription.trim() || undefined,
-          images: formImages,
-          primary_image_index: formPrimaryIndex
+          images: cappedImages,
+          primary_image_index: safePrimaryIndex
         });
         setPublishSuccess(`Product "${formName}" published to your store catalog.`);
       } else {
@@ -453,8 +560,9 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
           low_stock_threshold: parseInt(formThreshold, 10) || 10,
           listing_status: formStatus,
           description: formDescription.trim() || undefined,
-          images: formImages,
-          primary_image_index: formPrimaryIndex
+          ...(imagesHydrated
+            ? { images: cappedImages, primary_image_index: safePrimaryIndex }
+            : {})
         });
         setPublishSuccess(`Product "${formName}" updated successfully.`);
       }
@@ -2235,13 +2343,23 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
 
             <form onSubmit={handleSaveProduct} className="space-y-4 text-xs">
               {/* Product Images & Upload */}
-              <div className="space-y-2 p-4 bg-slate-50 border border-slate-200 rounded-xl">
-                <div className="flex items-center justify-between">
+              <div className="space-y-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <label className="block text-slate-800 font-semibold text-xs">Product Images (Up to 5)</label>
-                    <p className="text-[11px] text-slate-500">Supported formats: JPEG, PNG, WebP (max 5 MB each). Click star to select primary image.</p>
+                    <label className="block text-slate-800 font-semibold text-xs">
+                      Product Images ({formImages.length}/5)
+                    </label>
+                    <p className="text-[11px] text-slate-500">
+                      Upload JPEG, PNG, or WebP (max 5 MB) or add external image URLs. Click star to select primary image.
+                    </p>
                   </div>
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer transition shadow-xs">
+                  <label
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition shadow-xs ${
+                      uploadingImages || editImagesLoading || !imagesHydrated || formImages.length >= 5
+                        ? 'opacity-50 cursor-not-allowed'
+                        : 'cursor-pointer'
+                    }`}
+                  >
                     <UploadCloud className="w-4 h-4" />
                     <span>{uploadingImages ? 'Uploading...' : 'Upload Images'}</span>
                     <input
@@ -2249,34 +2367,80 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
                       multiple
                       accept="image/jpeg,image/png,image/webp"
                       onChange={handleImageUpload}
-                      disabled={uploadingImages || formImages.length >= 5}
+                      disabled={uploadingImages || editImagesLoading || !imagesHydrated || formImages.length >= 5}
                       className="hidden"
                     />
                   </label>
+                </div>
+
+                {/* Add External Image URL */}
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <Link2 className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="url"
+                      value={externalImageUrl}
+                      onChange={(e) => setExternalImageUrl(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddExternalImageUrl();
+                        }
+                      }}
+                      disabled={editImagesLoading || !imagesHydrated || formImages.length >= 5}
+                      placeholder="Or paste external image URL (https://...)"
+                      className="w-full bg-white border border-slate-300 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-slate-900 disabled:opacity-50"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAddExternalImageUrl}
+                    disabled={editImagesLoading || !imagesHydrated || formImages.length >= 5 || !externalImageUrl.trim()}
+                    className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 rounded-lg text-xs font-semibold transition disabled:opacity-50 cursor-pointer"
+                  >
+                    Add URL
+                  </button>
                 </div>
 
                 {imageUploadError && (
                   <p className="text-rose-600 text-xs">{imageUploadError}</p>
                 )}
 
-                {formImages.length > 0 ? (
-                  <div className="grid grid-cols-5 gap-3 pt-2">
+                {editImagesLoading ? (
+                  <div className="py-6 border border-slate-200 rounded-lg bg-white flex items-center justify-center text-xs text-slate-500 gap-2">
+                    <RefreshCw className="w-4 h-4 animate-spin text-indigo-600" />
+                    <span>Loading existing product images...</span>
+                  </div>
+                ) : formImages.length > 0 ? (
+                  <div className="grid grid-cols-5 gap-3 pt-1">
                     {formImages.map((imgUrl, idx) => (
                       <div
-                        key={idx}
+                        key={`${imgUrl}-${idx}`}
                         className={`relative group aspect-square rounded-lg border-2 overflow-hidden bg-white shadow-xs ${
                           formPrimaryIndex === idx ? 'border-indigo-600 ring-2 ring-indigo-200' : 'border-slate-200'
                         }`}
                       >
-                        <img src={imgUrl} alt={`Product ${idx + 1}`} className="w-full h-full object-cover" />
-                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col justify-between p-1.5">
+                        {brokenPreviewIndices[idx] ? (
+                          <div className="w-full h-full flex flex-col items-center justify-center bg-slate-100 text-slate-400 p-1 text-center">
+                            <ImageIcon className="w-5 h-5 mb-0.5" />
+                            <span className="text-[9px] leading-tight">Preview unavailable</span>
+                          </div>
+                        ) : (
+                          <img
+                            src={imgUrl}
+                            alt={`Product ${idx + 1}`}
+                            onError={() => setBrokenPreviewIndices((prev) => ({ ...prev, [idx]: true }))}
+                            className="w-full h-full object-cover"
+                          />
+                        )}
+                        <div className="absolute inset-0 bg-black/40 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity flex flex-col justify-between p-1.5">
                           <div className="flex justify-between items-center">
                             <button
                               type="button"
                               onClick={() => handleSetPrimaryImage(idx)}
                               title={formPrimaryIndex === idx ? 'Primary image' : 'Set as primary'}
-                              className={`p-1 rounded-md text-xs font-bold ${
-                                formPrimaryIndex === idx ? 'bg-indigo-600 text-white' : 'bg-white/80 hover:bg-white text-slate-800'
+                              className={`p-1 rounded-md text-xs font-bold cursor-pointer ${
+                                formPrimaryIndex === idx ? 'bg-indigo-600 text-white' : 'bg-white/90 hover:bg-white text-slate-800'
                               }`}
                             >
                               <Star className={`w-3.5 h-3.5 ${formPrimaryIndex === idx ? 'fill-white' : ''}`} />
@@ -2285,16 +2449,11 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
                               type="button"
                               onClick={() => handleRemoveImage(idx)}
                               title="Remove image"
-                              className="p-1 rounded-md bg-rose-600 hover:bg-rose-700 text-white"
+                              className="p-1 rounded-md bg-rose-600 hover:bg-rose-700 text-white cursor-pointer"
                             >
                               <X className="w-3.5 h-3.5" />
                             </button>
                           </div>
-                          {formPrimaryIndex === idx && (
-                            <span className="text-[9px] bg-indigo-600 text-white px-1.5 py-0.5 rounded text-center font-bold">
-                              PRIMARY
-                            </span>
-                          )}
                         </div>
                         {formPrimaryIndex === idx && (
                           <div className="absolute bottom-1 left-1 bg-indigo-600 text-white text-[9px] font-bold px-1 rounded shadow-xs">
@@ -2307,7 +2466,7 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
                 ) : (
                   <div className="py-6 border-2 border-dashed border-slate-300 rounded-lg flex flex-col items-center justify-center text-slate-400 gap-1">
                     <ImageIcon className="w-8 h-8 text-slate-300" />
-                    <span>No product images uploaded yet</span>
+                    <span>No product images added yet</span>
                   </div>
                 )}
               </div>
@@ -2483,7 +2642,7 @@ export const SellerView: React.FC<SellerViewProps> = ({ activeSubTab }) => {
                 </button>
                 <button
                   type="submit"
-                  disabled={formSubmitting || uploadingImages}
+                  disabled={formSubmitting || uploadingImages || editImagesLoading}
                   className="px-5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-semibold shadow-xs transition disabled:opacity-50"
                 >
                   {formSubmitting

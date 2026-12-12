@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import List, Optional, Dict
+from typing import List, Optional, Dict, Tuple
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc
@@ -213,6 +213,58 @@ async def upload_seller_product_images(
     )
     return uploaded_items
 
+def _persist_product_images(
+    db: Session,
+    product: Product,
+    image_urls: List[str],
+    primary_image_index: Optional[int],
+) -> Tuple[List[ProductImageItem], Optional[str]]:
+    """Persists up to 5 validated product images and marks the selected primary image."""
+    valid_urls = [u.strip() for u in image_urls if u and u.strip()][:5]
+    if not valid_urls:
+        return [], None
+
+    primary_idx = (
+        primary_image_index
+        if (primary_image_index is not None and 0 <= primary_image_index < len(valid_urls))
+        else 0
+    )
+
+    images_response: List[ProductImageItem] = []
+    primary_url: Optional[str] = None
+
+    for idx, img_url in enumerate(valid_urls):
+        img_id = f"IMG-{uuid.uuid4().hex[:8].upper()}"
+        is_primary = idx == primary_idx
+        if is_primary:
+            primary_url = img_url
+        img_type = "primary" if is_primary else "gallery"
+        src_type = "seller_upload" if img_url.startswith("/uploads/") else "external_url"
+
+        db.add(
+            ProductImage(
+                image_id=img_id,
+                product_id=product.product_id,
+                image_path=img_url,
+                image_type=img_type,
+                category=product.category,
+                subcategory=product.subcategory,
+                brand=product.brand,
+                source_type=src_type,
+            )
+        )
+        images_response.append(
+            ProductImageItem(
+                image_id=img_id,
+                image_url=img_url,
+                image_type=img_type,
+                is_primary=is_primary,
+            )
+        )
+
+    return images_response, primary_url
+
+
 @router.post("/me/products", response_model=SellerProductDetailResponse, status_code=status.HTTP_201_CREATED)
 def create_seller_product(
     req: SellerProductCreateRequest,
@@ -266,38 +318,12 @@ def create_seller_product(
     db.flush()
 
     # 6. Save ProductImages
-    images_response = []
-    primary_url = None
-    if req.images:
-        for idx, img_url in enumerate(req.images):
-            if not img_url:
-                continue
-            img_id = f"IMG-{uuid.uuid4().hex[:8].upper()}"
-            is_primary = (idx == (req.primary_image_index or 0))
-            if is_primary:
-                primary_url = img_url
-            img_type = "primary" if is_primary else "gallery"
-
-            p_img = ProductImage(
-                image_id=img_id,
-                product_id=new_product_id,
-                image_path=img_url,
-                image_type=img_type,
-                category=req.category,
-                subcategory=req.subcategory,
-                brand=req.brand,
-                source_type="seller_upload"
-            )
-            db.add(p_img)
-            images_response.append(ProductImageItem(
-                image_id=img_id,
-                image_url=img_url,
-                image_type=img_type,
-                is_primary=is_primary
-            ))
-
-    if not primary_url and images_response:
-        primary_url = images_response[0].image_url
+    images_response, primary_url = _persist_product_images(
+        db=db,
+        product=product,
+        image_urls=req.images or [],
+        primary_image_index=req.primary_image_index,
+    )
 
     # 7. Record initial InventoryHistory snapshot
     snapshot_id = f"INV-INIT-{uuid.uuid4().hex[:8].upper()}"
@@ -831,22 +857,18 @@ def update_seller_product(
 
     if req.images is not None:
         db.query(ProductImage).filter(ProductImage.product_id == product_id).delete(synchronize_session=False)
-        for idx, img_url in enumerate(req.images):
-            if not img_url:
-                continue
-            is_prim = (idx == (req.primary_image_index or 0))
-            img_type = "primary" if is_prim else "gallery"
-            new_p_img = ProductImage(
-                image_id=f"IMG-{uuid.uuid4().hex[:8].upper()}",
-                product_id=product_id,
-                image_path=img_url,
-                image_type=img_type,
-                category=product.category,
-                subcategory=product.subcategory,
-                brand=product.brand,
-                source_type="seller_upload"
-            )
-            db.add(new_p_img)
+        _persist_product_images(
+            db=db,
+            product=product,
+            image_urls=req.images,
+            primary_image_index=req.primary_image_index,
+        )
+    elif req.primary_image_index is not None:
+        existing_imgs = db.query(ProductImage).filter(ProductImage.product_id == product_id).all()
+        if existing_imgs:
+            target_idx = req.primary_image_index if 0 <= req.primary_image_index < len(existing_imgs) else 0
+            for idx, existing_img in enumerate(existing_imgs):
+                existing_img.image_type = "primary" if idx == target_idx else "gallery"
 
     log_audit_action(
         db,

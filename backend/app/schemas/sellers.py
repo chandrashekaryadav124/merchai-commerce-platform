@@ -1,6 +1,22 @@
 from typing import Optional, List
-from pydantic import BaseModel, Field
+from urllib.parse import urlparse
+from pydantic import BaseModel, Field, field_validator
 from datetime import datetime
+
+
+def _validate_image_list(v: Optional[List[str]]) -> Optional[List[str]]:
+    if v is None:
+        return None
+    cleaned = [item.strip() for item in v if isinstance(item, str) and item.strip()]
+    if len(cleaned) > 5:
+        raise ValueError("A maximum of 5 images are permitted per product listing.")
+    for url in cleaned:
+        if url.startswith("/uploads/products/") and ".." not in url:
+            continue
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("Each product image must be an uploaded image path or a valid http/https URL.")
+    return cleaned
 
 class SellerApplyRequest(BaseModel):
     store_name: str
@@ -174,8 +190,13 @@ class SellerProductCreateRequest(BaseModel):
     low_stock_threshold: Optional[int] = Field(default=10, ge=1)
     description: Optional[str] = None
     images: Optional[List[str]] = []
-    primary_image_index: Optional[int] = 0
+    primary_image_index: Optional[int] = Field(default=0, ge=0)
     listing_status: Optional[str] = "active"
+
+    @field_validator("images")
+    @classmethod
+    def validate_images(cls, v: Optional[List[str]]) -> Optional[List[str]]:
+        return _validate_image_list(v)
 
 class SellerProductUpdateRequest(BaseModel):
     product_name: Optional[str] = Field(default=None, min_length=2, max_length=255)
@@ -189,8 +210,13 @@ class SellerProductUpdateRequest(BaseModel):
     low_stock_threshold: Optional[int] = Field(default=None, ge=1)
     description: Optional[str] = None
     images: Optional[List[str]] = None
-    primary_image_index: Optional[int] = None
+    primary_image_index: Optional[int] = Field(default=None, ge=0)
     listing_status: Optional[str] = None
+
+    @field_validator("images")
+    @classmethod
+    def validate_images(cls, v: Optional[List[str]]) -> Optional[List[str]]:
+        return _validate_image_list(v)
 
 class SellerProductStatusUpdateRequest(BaseModel):
     listing_status: str = Field(..., pattern="^(active|paused|removed|draft)$")

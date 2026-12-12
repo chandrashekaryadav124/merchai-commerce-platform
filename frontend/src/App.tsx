@@ -283,10 +283,10 @@ export function App() {
   const isDevPreview = import.meta.env.VITE_ENABLE_DEV_ROLE_SWITCHER === 'true';
   const isRoleAuthorized = () => {
     if (isDevPreview) return true;
-    if (currentView === 'BECOME_SELLER') return true;
+    if (currentView === 'BECOME_SELLER') return !currentUser || currentUser.role.toUpperCase() === 'CUSTOMER';
     if (currentView === 'CUSTOMER') return true;
     if (!currentUser) return false;
-    return currentUser.role.toUpperCase() === currentView || currentUser.role.toUpperCase() === 'ADMIN';
+    return currentUser.role.toUpperCase() === currentView;
   };
 
   const getActiveItemLabel = () => {
@@ -464,17 +464,27 @@ export function App() {
                   <h4 className="font-bold text-white text-[11px] uppercase tracking-wider">Portals</h4>
                   <ul className="space-y-1 text-[#DCEAF0]/80 text-[11px]">
                     <li><button onClick={handleNavigateHome} className="hover:text-white transition">Customer Marketplace</button></li>
-                    <li><button onClick={() => handleSelectRoleView('SELLER')} className="hover:text-white transition">Seller Store Console</button></li>
-                    <li><button onClick={() => handleSelectRoleView('OPERATIONS')} className="hover:text-white transition">Operations Logistics Hub</button></li>
+                    {(isDevPreview || currentUser?.role?.toUpperCase() === 'SELLER') && (
+                      <li><button onClick={() => handleSelectRoleView('SELLER')} className="hover:text-white transition">Seller Store Console</button></li>
+                    )}
+                    {(isDevPreview || currentUser?.role?.toUpperCase() === 'OPERATIONS') && (
+                      <li><button onClick={() => handleSelectRoleView('OPERATIONS')} className="hover:text-white transition">Operations Logistics Hub</button></li>
+                    )}
                   </ul>
                 </div>
 
                 <div className="space-y-1.5">
                   <h4 className="font-bold text-white text-[11px] uppercase tracking-wider">Logistics & Support</h4>
                   <ul className="space-y-1 text-[#DCEAF0]/80 text-[11px]">
-                    <li><button onClick={() => handleSelectRoleView('SUPPORT')} className="hover:text-white transition">Customer Support Desk</button></li>
-                    <li><button onClick={() => handleSelectRoleView('ADMIN')} className="hover:text-white transition">Master Administrator</button></li>
-                    <li><button onClick={handleOpenBecomeSeller} className="hover:text-white transition text-[#FCA311]">Register New Store</button></li>
+                    {(isDevPreview || currentUser?.role?.toUpperCase() === 'SUPPORT') && (
+                      <li><button onClick={() => handleSelectRoleView('SUPPORT')} className="hover:text-white transition">Customer Support Desk</button></li>
+                    )}
+                    {(isDevPreview || currentUser?.role?.toUpperCase() === 'ADMIN') && (
+                      <li><button onClick={() => handleSelectRoleView('ADMIN')} className="hover:text-white transition">Master Administrator</button></li>
+                    )}
+                    {(!currentUser || currentUser.role?.toLowerCase() === 'customer') && (
+                      <li><button onClick={handleOpenBecomeSeller} className="hover:text-white transition text-[#FCA311]">Register New Store</button></li>
+                    )}
                   </ul>
                 </div>
 

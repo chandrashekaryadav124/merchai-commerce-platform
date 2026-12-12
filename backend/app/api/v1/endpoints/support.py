@@ -1,16 +1,18 @@
 import uuid
 from typing import List, Optional
 from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
-from sqlalchemy import func, or_
+from sqlalchemy import func, desc, or_
 from pydantic import BaseModel
 from app.db.session import get_db
+from app.models.orders import Order
 from app.models.support import SupportTicket
 from app.schemas.support import SupportTicketResponse, SupportTicketCreate, SupportTicketUpdate
 from app.core.deps import get_current_user, RoleChecker
 from app.models.users import AppUser
 from app.services.audit_service import log_audit_action
+from app.services.customer_account_service import resolve_customer_ids
 
 router = APIRouter()
 
@@ -128,42 +130,62 @@ def get_tickets(
     current_user: AppUser = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    query = db.query(SupportTicket)
-    if current_user.role == "customer":
-        query = query.filter(SupportTicket.customer_id == current_user.user_id)
+    role = (current_user.role or "").strip().lower()
+    if role == "customer":
+        customer_ids = resolve_customer_ids(db, current_user)
+        query = db.query(SupportTicket).filter(SupportTicket.customer_id.in_(customer_ids))
+    elif role in ("support", "operations", "admin"):
+        query = db.query(SupportTicket)
     else:
-        if status_filter and status_filter.lower() != "all":
-            query = query.filter(SupportTicket.ticket_status == status_filter)
-        if issue_type_filter and issue_type_filter.lower() != "all":
-            query = query.filter(SupportTicket.issue_type == issue_type_filter)
-        if priority_filter and priority_filter.lower() == "high":
-            query = query.filter(SupportTicket.issue_type.in_(["delivery_delay", "return"]))
-        if search and search.strip():
-            term = f"%{search.strip()}%"
-            query = query.filter(
-                or_(
-                    SupportTicket.ticket_id.ilike(term),
-                    SupportTicket.order_id.ilike(term),
-                    SupportTicket.customer_message.ilike(term),
-                    SupportTicket.customer_id.ilike(term)
-                )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied. Role '{current_user.role}' is not authorized to view support tickets.",
+        )
+
+    if status_filter and status_filter.lower() != "all":
+        query = query.filter(SupportTicket.ticket_status == status_filter)
+    if issue_type_filter and issue_type_filter.lower() != "all":
+        query = query.filter(SupportTicket.issue_type == issue_type_filter)
+    if priority_filter and priority_filter.lower() == "high":
+        query = query.filter(SupportTicket.issue_type.in_(["delivery_delay", "return"]))
+    if search and search.strip() and role != "customer":
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                SupportTicket.ticket_id.ilike(term),
+                SupportTicket.order_id.ilike(term),
+                SupportTicket.customer_message.ilike(term),
+                SupportTicket.customer_id.ilike(term)
             )
+        )
 
     return query.order_by(SupportTicket.ticket_id.desc()).offset(offset).limit(limit).all()
 
 @router.post("/tickets", response_model=SupportTicketResponse)
 def create_ticket(
     ticket_in: SupportTicketCreate,
-    current_user: AppUser = Depends(get_current_user),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
+    clean_order_id = ticket_in.order_id.strip() if ticket_in.order_id and ticket_in.order_id.strip() else None
+    if clean_order_id:
+        order = db.query(Order).filter(Order.order_id == clean_order_id).first()
+        if not order:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
+        customer_ids = resolve_customer_ids(db, current_user)
+        if order.customer_id not in customer_ids:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied. You can only create support tickets for your own orders.",
+            )
+
     new_ticket_id = f"TKT{uuid.uuid4().hex[:7].upper()}"
     now_str = datetime.now().strftime("%Y-%m-%d")
 
     new_ticket = SupportTicket(
         ticket_id=new_ticket_id,
         customer_id=current_user.user_id,
-        order_id=ticket_in.order_id,
+        order_id=clean_order_id,
         issue_type=ticket_in.issue_type,
         customer_message=ticket_in.customer_message,
         resolution_guidance="Pending agent review.",

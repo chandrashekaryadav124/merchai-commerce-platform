@@ -2,7 +2,7 @@ import uuid
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import or_
+from sqlalchemy import or_, exists
 from app.db.session import get_db
 from app.models.products import Product, ProductImage, ProductKnowledge
 from app.models.sellers import Seller, SellerProduct
@@ -80,20 +80,19 @@ def list_products(
     search: Optional[str] = None,
     min_price: Optional[float] = None,
     max_price: Optional[float] = None,
-    limit: int = Query(default=50, le=200),
+    sort: Optional[str] = Query(default="featured", pattern="^(featured|price_asc|price_desc|rating)$"),
+    limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db)
 ):
     query = db.query(Product)
 
-    # Exclude products whose seller listing has been archived or removed
-    inactive_product_ids = [
-        row[0] for row in db.query(SellerProduct.product_id).filter(
-            SellerProduct.listing_status.in_(["removed", "paused", "draft"])
-        ).all()
-    ]
-    if inactive_product_ids:
-        query = query.filter(Product.product_id.notin_(inactive_product_ids))
+    # Exclude products whose seller listing has been archived, paused, or drafted
+    inactive_exists = exists().where(
+        SellerProduct.product_id == Product.product_id,
+        SellerProduct.listing_status.in_(["removed", "paused", "draft"]),
+    )
+    query = query.filter(~inactive_exists)
     
     if category and category != "All":
         cat_terms = [c.strip() for c in category.replace("&", ",").split(",") if c.strip()]
@@ -109,6 +108,22 @@ def list_products(
         query = query.filter(Product.price >= min_price)
     if max_price is not None:
         query = query.filter(Product.price <= max_price)
+
+    sort_key = (sort if isinstance(sort, str) else "featured").strip().lower()
+    if sort_key == "price_asc":
+        query = query.order_by(Product.price.is_(None), Product.price.asc(), Product.product_id.asc())
+    elif sort_key == "price_desc":
+        query = query.order_by(Product.price.is_(None), Product.price.desc(), Product.product_id.asc())
+    elif sort_key == "rating":
+        query = query.order_by(
+            Product.rating_average.is_(None),
+            Product.rating_average.desc(),
+            Product.rating_count.is_(None),
+            Product.rating_count.desc(),
+            Product.product_id.asc(),
+        )
+    else:
+        query = query.order_by(Product.product_id.asc())
 
     offset_val = offset if isinstance(offset, int) else 0
     limit_val = limit if isinstance(limit, int) else 50
@@ -129,7 +144,11 @@ def list_products(
     img_map = {}
     for img in imgs:
         if img.image_path:
-            img_map.setdefault(img.product_id, []).append(img.image_path)
+            bucket = img_map.setdefault(img.product_id, [])
+            if (img.image_type or "").lower() == "primary":
+                bucket.insert(0, img.image_path)
+            else:
+                bucket.append(img.image_path)
 
     pks = db.query(ProductKnowledge).filter(ProductKnowledge.product_id.in_(product_ids)).all() if product_ids else []
     pk_map = {}

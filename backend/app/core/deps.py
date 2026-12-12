@@ -93,17 +93,11 @@ def get_current_approved_seller(
     current_user: AppUser = Depends(get_current_user),
     db: Session = Depends(get_db)
 ) -> Seller:
-    if current_user.role not in ["seller", "admin"]:
+    if current_user.role != "seller":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Access denied. Required role in ['seller', 'admin'], but current role is '{current_user.role}'."
+            detail=f"Access denied. Required role 'seller', but current role is '{current_user.role}'."
         )
-
-    if current_user.role == "admin":
-        seller = db.query(Seller).first()
-        if not seller:
-            raise HTTPException(status_code=404, detail="No seller profile exists in the system.")
-        return seller
 
     seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
     if not seller:

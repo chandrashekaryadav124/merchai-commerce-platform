@@ -162,21 +162,24 @@ def list_orders(
     current_user: AppUser = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    role = (current_user.role or "").strip().lower()
     query = db.query(Order)
-    if current_user.role == "customer":
+    if role == "customer":
         cust_ids = resolve_customer_ids(db, current_user)
         query = query.filter(Order.customer_id.in_(cust_ids))
-    elif current_user.role == "seller":
+    elif role in ("operations", "support", "admin"):
+        pass
+    else:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Sellers must access store orders via /api/v1/orders/seller endpoint."
+            detail="Sellers and unauthorized roles must not query platform customer orders directly."
         )
     return query.limit(limit).all()
 
 @router.post("", response_model=OrderResponse)
 def place_order(
     order_in: OrderCreate,
-    current_user: AppUser = Depends(get_current_user),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     if not order_in.items:
@@ -411,8 +414,9 @@ def update_seller_order_status(
 
     current_norm = normalize_status(so.status)
     target_norm = payload.new_status.strip().upper()
+    role = (current_user.role or "").strip().lower()
 
-    # Seller transition permissions
+    # Role-specific transition state machines
     valid_seller_transitions = {
         "PLACED": ["ACCEPTED", "CANCELLED"],
         "ACCEPTED": ["PROCESSING", "CANCELLED"],
@@ -421,17 +425,46 @@ def update_seller_order_status(
         "READY_FOR_PICKUP": [],
         "HANDED_OVER": [],
         "IN_TRANSIT": [],
+        "OUT_FOR_DELIVERY": [],
+        "DELIVERED": [],
+        "CANCELLED": []
+    }
+    valid_operations_transitions = {
+        "PLACED": ["CANCELLED"],
+        "ACCEPTED": ["CANCELLED"],
+        "PROCESSING": ["CANCELLED"],
+        "PACKED": ["READY_FOR_PICKUP", "CANCELLED"],
+        "READY_FOR_PICKUP": ["HANDED_OVER", "CANCELLED"],
+        "HANDED_OVER": ["IN_TRANSIT", "CANCELLED"],
+        "IN_TRANSIT": ["OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"],
+        "OUT_FOR_DELIVERY": ["DELIVERED", "CANCELLED"],
+        "DELIVERED": [],
+        "CANCELLED": []
+    }
+    valid_admin_transitions = {
+        "PLACED": ["ACCEPTED", "CANCELLED"],
+        "ACCEPTED": ["PROCESSING", "CANCELLED"],
+        "PROCESSING": ["PACKED", "CANCELLED"],
+        "PACKED": ["READY_FOR_PICKUP", "CANCELLED"],
+        "READY_FOR_PICKUP": ["HANDED_OVER", "CANCELLED"],
+        "HANDED_OVER": ["IN_TRANSIT", "CANCELLED"],
+        "IN_TRANSIT": ["OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"],
+        "OUT_FOR_DELIVERY": ["DELIVERED", "CANCELLED"],
         "DELIVERED": [],
         "CANCELLED": []
     }
 
-    if current_user.role == "seller":
-        allowed = valid_seller_transitions.get(current_norm, [])
-        if target_norm not in allowed:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid state transition from '{current_norm}' to '{target_norm}'. Allowed next states: {allowed}. Handover and delivery must be handled by Operations."
-            )
+    role_transition_map = {
+        "seller": valid_seller_transitions,
+        "operations": valid_operations_transitions,
+        "admin": valid_admin_transitions,
+    }
+    allowed = role_transition_map.get(role, {}).get(current_norm, [])
+    if target_norm not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid state transition from '{current_norm}' to '{target_norm}' for role '{role}'. Allowed next states: {allowed}."
+        )
 
     prev_status = so.status
     so.status = target_norm
@@ -467,11 +500,18 @@ def get_customer_order_tracking(
     current_user: AppUser = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    role = (current_user.role or "").strip().lower()
+    if role not in ("customer", "operations", "support", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied. Role '{current_user.role}' cannot access customer order tracking."
+        )
+
     order = db.query(Order).filter(Order.order_id == order_id).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found.")
 
-    if current_user.role == "customer":
+    if role == "customer":
         cust_ids = resolve_customer_ids(db, current_user)
         if order.customer_id not in cust_ids:
             raise HTTPException(status_code=403, detail="Access denied to tracking details for this order.")

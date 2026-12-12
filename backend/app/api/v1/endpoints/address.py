@@ -18,7 +18,7 @@ router = APIRouter()
 
 @router.get("", response_model=List[AddressResponse])
 def get_addresses(
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -29,7 +29,7 @@ def get_addresses(
 @router.post("", response_model=AddressResponse, status_code=status.HTTP_201_CREATED)
 def create_address(
     addr_in: AddressCreate,
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -41,7 +41,7 @@ def create_address(
 @router.get("/{address_id}", response_model=AddressResponse)
 def get_address_detail(
     address_id: int,
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -53,7 +53,7 @@ def get_address_detail(
 def update_address(
     address_id: int,
     addr_in: AddressUpdate,
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -64,7 +64,7 @@ def update_address(
 @router.delete("/{address_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_address(
     address_id: int,
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """
@@ -76,7 +76,7 @@ def delete_address(
 @router.patch("/{address_id}/default", response_model=AddressResponse)
 def set_default_address(
     address_id: int,
-    current_user: AppUser = Depends(RoleChecker(["customer", "admin"])),
+    current_user: AppUser = Depends(RoleChecker(["customer"])),
     db: Session = Depends(get_db)
 ):
     """

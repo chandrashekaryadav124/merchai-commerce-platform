@@ -3,7 +3,7 @@ import sys
 import secrets
 import logging
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import List, Optional
 from urllib.parse import quote_plus, urlparse
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -132,6 +132,13 @@ class Settings(BaseModel):
     # AI / LLM
     LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "mock")
     LLM_API_KEY: str = os.getenv("LLM_API_KEY", "mock_key")
+
+    # Phase 2 Role-Based Hybrid RAG Microservice
+    PHASE2_RAG_BASE_URL: str = os.getenv(
+        "PHASE2_RAG_BASE_URL",
+        "http://127.0.0.1:8000"
+    ).strip().rstrip("/")
+    PHASE2_RAG_TIMEOUT_SECONDS: float = float(os.getenv("PHASE2_RAG_TIMEOUT_SECONDS", "30.0"))
 
     @property
     def is_production(self) -> bool:

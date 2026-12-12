@@ -10,7 +10,8 @@ import type {
   AdminFinancialOverview,
   PaymentStatusDistributionItem,
   PlatformGrowthPoint,
-  RecentTransactionItem
+  RecentTransactionItem,
+  Phase2HealthStatus
 } from '../../types';
 import {
   fetchAdminMetrics,
@@ -27,7 +28,8 @@ import {
   fetchAdminFinancialOverview,
   fetchAdminPaymentStatusDistribution,
   fetchAdminGrowthTrend,
-  fetchAdminRecentTransactions
+  fetchAdminRecentTransactions,
+  fetchPhase2RagHealth
 } from '../../services/api';
 import {
   StatusBadge,
@@ -173,6 +175,8 @@ export const AdminView: React.FC<AdminViewProps> = ({ activeSubTab }) => {
   const [fraudAlerts, setFraudAlerts] = useState<FraudAlert[]>([]);
   const [users, setUsers] = useState<any[]>([]);
   const [sellers, setSellers] = useState<any[]>([]);
+  const [ragHealth, setRagHealth] = useState<Phase2HealthStatus | null>(null);
+  const [ragHealthLoading, setRagHealthLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -204,6 +208,28 @@ export const AdminView: React.FC<AdminViewProps> = ({ activeSubTab }) => {
   useEffect(() => {
     loadData();
   }, []);
+
+  const checkRagHealth = async () => {
+    setRagHealthLoading(true);
+    try {
+      const status = await fetchPhase2RagHealth();
+      setRagHealth(status);
+    } catch (err: any) {
+      setRagHealth({
+        service: 'phase2_hybrid_rag',
+        reachable: false,
+        detail: err?.message || 'Unable to verify Phase 2 RAG microservice status.'
+      });
+    } finally {
+      setRagHealthLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'settings') {
+      checkRagHealth();
+    }
+  }, [activeTab]);
 
   const loadData = async () => {
     setLoading(true);
@@ -1522,6 +1548,58 @@ export const AdminView: React.FC<AdminViewProps> = ({ activeSubTab }) => {
                   </div>
                 </div>
               </div>
+            </div>
+
+            {/* Phase 2 Hybrid RAG Microservice Connectivity Diagnostic (Admin Only) */}
+            <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h4 className="font-bold text-slate-800 text-xs uppercase tracking-wider">
+                    Phase 2 Hybrid RAG Microservice Connectivity
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    Server-to-server health check (/health and optional /auth/test)
+                  </p>
+                </div>
+                <button
+                  onClick={checkRagHealth}
+                  disabled={ragHealthLoading}
+                  className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-[11px] font-semibold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${ragHealthLoading ? 'animate-spin' : ''}`} />
+                  <span>{ragHealthLoading ? 'Checking...' : 'Check Status'}</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                <div className="p-3 bg-white rounded-lg border border-slate-200">
+                  <span className="text-[10px] text-slate-500 uppercase font-semibold">Service Status</span>
+                  <p className={`text-sm font-bold mt-0.5 ${ragHealth?.reachable ? 'text-emerald-700' : 'text-rose-700'}`}>
+                    {ragHealth ? (ragHealth.reachable ? 'Connected' : 'Unreachable') : 'Not Checked'}
+                  </p>
+                </div>
+                <div className="p-3 bg-white rounded-lg border border-slate-200">
+                  <span className="text-[10px] text-slate-500 uppercase font-semibold">Auth Forward (/auth/test)</span>
+                  <p className="text-sm font-bold mt-0.5 text-slate-800">
+                    {ragHealth?.auth_test
+                      ? ragHealth.auth_test.ok
+                        ? `Verified (${ragHealth.auth_test.status_code})`
+                        : `Unavailable (${ragHealth.auth_test.status_code ?? 'err'})`
+                      : 'N/A'}
+                  </p>
+                </div>
+                <div className="p-3 bg-white rounded-lg border border-slate-200">
+                  <span className="text-[10px] text-slate-500 uppercase font-semibold">Latency</span>
+                  <p className="text-sm font-mono font-bold mt-0.5 text-slate-800">
+                    {ragHealth?.latency_ms != null ? `${ragHealth.latency_ms} ms` : '—'}
+                  </p>
+                </div>
+              </div>
+              {ragHealth?.detail && (
+                <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                  {ragHealth.detail}
+                </p>
+              )}
             </div>
           </div>
         </div>

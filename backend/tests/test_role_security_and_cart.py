@@ -294,22 +294,84 @@ def test_seller_a_cannot_view_seller_b_products():
     assert any(p["product_id"] == "PROD_TEST_102" for p in products_s2)
 
 # ============================================================================
-# TASK 3: Chatbot Order Tracking & Authorization
+# TASK 3: Chatbot Role-Based Routing & Authorization (Phase 2 Hybrid RAG)
 # ============================================================================
 
-def test_guest_cannot_track_order_via_chatbot():
-    """Unauthenticated guest cannot track private orders via chatbot."""
+def test_guest_cannot_track_order_via_chatbot(monkeypatch):
+    """Unauthenticated guest routes to Phase 2 public /chat without JWT."""
+    import httpx
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "PHASE2_RAG_BASE_URL", "http://phase2-mock.local")
+    recorded = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def request(self, method, url, headers=None, json=None, params=None):
+            recorded.append((url, headers, json))
+            return httpx.Response(200, json={
+                "question": json["question"],
+                "answer": "Please sign in to track your personal orders.",
+                "role": "guest",
+                "session_id": None,
+                "sources": [],
+                "found_context": False,
+            })
+
+    monkeypatch.setattr("app.services.phase2_rag_service.httpx.Client", FakeClient)
+
     res = client.post("/api/v1/ai/chat", json={
         "messages": [{"role": "user", "content": "Where is my order ORD-ALICE-1001?"}]
     })
     assert res.status_code == 200
     data = res.json()
-    assert "sign in" in data["reply"].lower()
-    assert data["order_status_card"] is None
+    assert data["role"] == "guest"
+    assert "sign in" in data["answer"].lower()
+    assert recorded[0][0] == "http://phase2-mock.local/chat"
+    assert "Authorization" not in recorded[0][1]
 
-def test_customer_tracks_only_their_own_order_via_chatbot():
-    """Customer Alice can track her own order ORD-ALICE-1001, but asking for Bob's order returns safe refusal."""
+def test_customer_tracks_only_their_own_order_via_chatbot(monkeypatch):
+    """Authenticated customer routes to /api/v1/hybrid-chat with forwarded JWT."""
+    import httpx
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "PHASE2_RAG_BASE_URL", "http://phase2-mock.local")
     headers_a = make_headers("USR_CUST_A", "customer")
+    recorded = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def request(self, method, url, headers=None, json=None, params=None):
+            recorded.append((url, headers, json))
+            if "ORD-ALICE-1001" in json["question"]:
+                return httpx.Response(200, json={
+                    "question": json["question"],
+                    "answer": "Order ORD-ALICE-1001 is Shipped.",
+                    "role": "customer",
+                    "session_id": "sess-alice-1",
+                    "sources": [],
+                    "found_context": True,
+                })
+            return httpx.Response(200, json={
+                "question": json["question"],
+                "answer": "No order with reference ORD-BOB-2002 was found under your account.",
+                "role": "customer",
+                "session_id": "sess-alice-1",
+                "sources": [],
+                "found_context": False,
+            })
+
+    monkeypatch.setattr("app.services.phase2_rag_service.httpx.Client", FakeClient)
 
     # 1. Alice tracks her own order
     res_own = client.post("/api/v1/ai/chat", json={
@@ -317,17 +379,18 @@ def test_customer_tracks_only_their_own_order_via_chatbot():
     }, headers=headers_a)
     assert res_own.status_code == 200
     data_own = res_own.json()
-    assert data_own["order_status_card"] is not None
-    assert data_own["order_status_card"]["order_id"] == "ORD-ALICE-1001"
+    assert data_own["role"] == "customer"
+    assert "ORD-ALICE-1001" in data_own["answer"]
+    assert recorded[0][0] == "http://phase2-mock.local/api/v1/hybrid-chat"
+    assert recorded[0][1]["Authorization"] == headers_a["Authorization"]
 
-    # 2. Alice tries to track Bob's order (Cross-Tenant isolation)
+    # 2. Alice tries to track Bob's order
     res_cross = client.post("/api/v1/ai/chat", json={
-        "messages": [{"role": "user", "content": "Track order ORD-BOB-2002"}]
+        "messages": [{"role": "user", "content": "Track order ORD-BOB-2002"}],
+        "session_id": "sess-alice-1"
     }, headers=headers_a)
     assert res_cross.status_code == 200
-    data_cross = res_cross.json()
-    assert data_cross["order_status_card"] is None
-    assert "no order with reference 'ord-bob-2002' was found under your registered account" in data_cross["reply"].lower()
+    assert "no order with reference ord-bob-2002" in res_cross.json()["answer"].lower()
 
 # ============================================================================
 # Token Integrity & Admin Governance

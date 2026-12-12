@@ -1,12 +1,12 @@
-from typing import Optional, List, Dict, Any, Literal
+from typing import Optional, List, Dict, Any, Union
 from pydantic import BaseModel, Field, field_validator
-from app.schemas.products import ProductResponse
 
 VALID_ROLES = {"user", "assistant", "system"}
 
+
 class ChatMessage(BaseModel):
     role: str = Field(..., description="Message author role: 'user', 'assistant', or 'system'")
-    content: str = Field(..., min_length=1, max_length=2000, description="Message text content")
+    content: str = Field(..., min_length=1, max_length=4000, description="Message text content")
 
     @field_validator("role")
     @classmethod
@@ -24,53 +24,81 @@ class ChatMessage(BaseModel):
             raise ValueError("Message content cannot be blank or whitespace only")
         return clean
 
+
 class ChatConversationRequest(BaseModel):
-    messages: List[ChatMessage] = Field(
-        ...,
-        min_length=1,
-        max_length=20,
-        description="Conversation message history (maximum 20 messages)"
+    question: Optional[str] = Field(None, max_length=4000, description="Direct user question for Phase 2 Hybrid RAG")
+    messages: Optional[List[ChatMessage]] = Field(
+        None,
+        max_length=50,
+        description="Optional conversation message history; latest user message is used if question is omitted",
     )
-    session_id: Optional[str] = Field(None, max_length=100, description="Optional client session identifier")
-    context: Optional[Dict[str, Any]] = Field(None, description="Optional safe contextual metadata (e.g. active_page)")
+    session_id: Optional[str] = Field(None, max_length=128, description="Phase 2 conversation session UUID")
+    order_id: Optional[str] = Field(None, max_length=64, description="Optional order reference for support/operations queries")
+    context: Optional[Dict[str, Any]] = Field(None, description="Optional non-authoritative UI context metadata")
 
-class OrderStatusCard(BaseModel):
-    order_id: str
-    order_date: Optional[str] = None
-    order_status: str
-    shipping_method: Optional[str] = None
-    delivery_city: Optional[str] = None
-    final_amount: Optional[float] = None
-    recipient_name: Optional[str] = None
+    @field_validator("question")
+    @classmethod
+    def validate_question(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        clean = v.strip()
+        if not clean:
+            raise ValueError("Question cannot be blank or whitespace only")
+        return clean
 
-class TicketCreatedCard(BaseModel):
-    ticket_id: str
-    issue_type: str
-    status: str
-    created_at: str
-    message: str
 
 class ChatConversationResponse(BaseModel):
+    question: str
+    answer: str
     reply: str
-    intent: Literal["product_discovery", "order_tracking", "policy_faq", "support_escalation", "general"]
-    suggested_actions: List[str] = []
-    recommended_products: List[ProductResponse] = []
-    order_status_card: Optional[OrderStatusCard] = None
-    ticket_created: Optional[TicketCreatedCard] = None
+    role: str
+    session_id: Optional[str] = None
+    sources: List[Union[Dict[str, Any], str]] = Field(default_factory=list)
+    found_context: bool = False
+    retrieval_time: Optional[float] = None
+    generation_time: Optional[float] = None
+    response_time: Optional[float] = None
+    intent: str = "hybrid_rag"
+
+
+class ConversationRenameRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200, description="New conversation title")
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, v: str) -> str:
+        clean = v.strip()
+        if not clean:
+            raise ValueError("Conversation title cannot be blank")
+        return clean
+
+
+class Phase2HealthStatus(BaseModel):
+    service: str = "phase2_hybrid_rag"
+    reachable: bool
+    status_code: Optional[int] = None
+    health: Optional[Dict[str, Any]] = None
+    auth_test: Optional[Dict[str, Any]] = None
+    latency_ms: Optional[float] = None
+    detail: Optional[str] = None
+
 
 # Existing legacy schemas for backwards compatibility
 class GenerateListingReq(BaseModel):
     seed_text: str
     category_name: Optional[str] = "Food & Gourmet"
 
+
 class ShoppingAssistantReq(BaseModel):
     user_query: str
     budget: Optional[float] = 2000.0
     location: Optional[str] = "Bengaluru"
 
+
 class SellerAdvisorReq(BaseModel):
     seller_id: str
     question: str
+
 
 class RAGQueryReq(BaseModel):
     seller_id: str

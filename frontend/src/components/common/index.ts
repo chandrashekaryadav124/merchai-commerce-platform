@@ -6,5 +6,4 @@ export * from './PageHeader';
 export * from './ChartCard';
 export * from './SearchInput';
 export * from './DataTable';
-export * from './DashboardLayout';
 

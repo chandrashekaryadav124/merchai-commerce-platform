@@ -1,4 +1,4 @@
-from typing import Generator, List, Optional
+from typing import List, Optional, Tuple
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
@@ -50,29 +50,32 @@ def get_current_user(
     
     return user
 
-def get_optional_current_user(
+
+def get_current_user_and_token(
     token: Optional[str] = Depends(oauth2_scheme),
-    db: Session = Depends(get_db)
-) -> Optional[AppUser]:
+    db: Session = Depends(get_db),
+) -> Tuple[AppUser, str]:
     """
-    Safely resolves the authenticated user if a valid Bearer token is provided.
-    Returns None if the request is unauthenticated (guest access) without raising an exception.
+    Requires a valid authenticated user and returns both the verified AppUser
+    and the raw Bearer JWT for forwarding to Phase 2.
+    """
+    user = get_current_user(token=token, db=db)
+    return user, token
+
+
+def get_optional_user_and_token(
+    token: Optional[str] = Depends(oauth2_scheme),
+    db: Session = Depends(get_db),
+) -> Tuple[Optional[AppUser], Optional[str]]:
+    """
+    Resolves guest access (None, None) when no Authorization header is sent.
+    If a Bearer token IS supplied, strictly validates it and raises 401/403
+    instead of silently downgrading an expired or tampered session to guest.
     """
     if not token:
-        return None
-    try:
-        payload = decode_token(token)
-        if not payload:
-            return None
-        user_id = payload.get("sub")
-        if not user_id:
-            return None
-        user = db.query(AppUser).filter(AppUser.user_id == user_id).first()
-        if not user or not user.is_active:
-            return None
-        return user
-    except Exception:
-        return None
+        return None, None
+    user = get_current_user(token=token, db=db)
+    return user, token
 
 class RoleChecker:
     def __init__(self, allowed_roles: List[str]):

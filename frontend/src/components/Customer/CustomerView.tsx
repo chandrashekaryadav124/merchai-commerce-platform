@@ -1,10 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import type { Category, Product, CartItem, AIShoppingAssistantResponse, User, CustomerAddress, CheckoutSummary } from '../../types';
+import type { Category, Product, CartItem, User, CustomerAddress, CheckoutSummary } from '../../types';
 import {
   fetchCategories,
   fetchProducts,
   fetchProductDetails,
-  askShoppingAssistant,
   fetchCustomerAddresses,
   createCustomerAddress,
   fetchCheckoutSummary,
@@ -24,7 +23,6 @@ import {
   CheckCircle2,
   Store,
   X,
-  Bot,
   User as UserIcon,
   ShoppingBag,
   Tag,
@@ -36,7 +34,6 @@ import {
   SlidersHorizontal,
   Plus,
   Minus,
-  Check,
   Trash2,
   AlertCircle,
   CreditCard,
@@ -50,8 +47,8 @@ interface CustomerViewProps {
   setCart: React.Dispatch<React.SetStateAction<CartItem[]>>;
   isCartOpen: boolean;
   setIsCartOpen: (open: boolean) => void;
-  isAIOpen: boolean;
   setIsAIOpen: (open: boolean) => void;
+  onOpenAIWithPrompt?: (prompt: string) => void;
   currentUser?: User | null;
   onOpenAuth?: () => void;
   sidebarSubTab?: string;
@@ -63,8 +60,8 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
   setCart,
   isCartOpen,
   setIsCartOpen,
-  isAIOpen,
   setIsAIOpen,
+  onOpenAIWithPrompt,
   currentUser,
   onOpenAuth,
   sidebarSubTab
@@ -76,12 +73,6 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
   const [modalQuantity, setModalQuantity] = useState<number>(1);
   const [loading, setLoading] = useState<boolean>(true);
   const [sortBy, setSortBy] = useState<'featured' | 'price_asc' | 'price_desc' | 'rating'>('featured');
-
-  // AI Assistant State
-  const [aiQuery, setAIQuery] = useState<string>('');
-  const [aiBudget, setAIBudget] = useState<number>(1500);
-  const [aiLoading, setAILoading] = useState<boolean>(false);
-  const [aiResponse, setAIResponse] = useState<AIShoppingAssistantResponse | null>(null);
 
   // Multi-step checkout states
   const [checkoutStep, setCheckoutStep] = useState<'cart' | 'address' | 'summary' | 'confirmed'>('cart');
@@ -265,32 +256,6 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
     } catch (err) {
       console.error(err);
     }
-  };
-
-  const handleAISubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!aiQuery.trim()) return;
-    setAILoading(true);
-    try {
-      const res = await askShoppingAssistant(aiQuery, aiBudget);
-      setAIResponse(res);
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setAILoading(false);
-    }
-  };
-
-  const handleConfirmAICart = () => {
-    if (!aiResponse || !aiResponse.suggested_cart) return;
-    aiResponse.suggested_cart.forEach((item) => {
-      const matchedProd = products.find((p) => (p.product_id || p.id) === item.product_id);
-      if (matchedProd) {
-        handleAddToCart(matchedProd, item.quantity);
-      }
-    });
-    setIsAIOpen(false);
-    setIsCartOpen(true);
   };
 
   const handleProceedToAddress = async () => {
@@ -485,8 +450,11 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
                     <button
                       key={idx}
                       onClick={() => {
-                        setAIQuery(prompt);
-                        setIsAIOpen(true);
+                        if (onOpenAIWithPrompt) {
+                          onOpenAIWithPrompt(prompt);
+                        } else {
+                          setIsAIOpen(true);
+                        }
                       }}
                       className="px-3 py-1 bg-white/10 hover:bg-white/20 rounded-full text-[11px] text-[#DCEAF0] transition cursor-pointer"
                     >
@@ -956,119 +924,6 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
               </div>
             );
           })()}
-
-          {/* CONVERSATIONAL AI SHOPPING ASSISTANT MODAL */}
-          {isAIOpen && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
-              <div className="bg-white border border-[#DCEAF0] rounded-3xl max-w-xl w-full p-6 sm:p-8 space-y-6 relative shadow-2xl">
-                
-                {/* Modal Header */}
-                <div className="flex items-center justify-between pb-4 border-b border-[#DCEAF0]">
-                  <div className="flex items-center space-x-3">
-                    <div className="w-10 h-10 rounded-xl bg-[#14213D] flex items-center justify-center shadow-md">
-                      <Bot className="w-5 h-5 text-[#FCA311]" />
-                    </div>
-                    <div>
-                      <h3 className="font-bold text-base text-[#14213D]">MerchAI Shopping Assistant</h3>
-                      <p className="text-xs text-[#667085]">Constraint-Aware Product Curation & Carts</p>
-                    </div>
-                  </div>
-
-                  <button
-                    onClick={() => setIsAIOpen(false)}
-                    className="p-2 bg-[#F5F1E8] hover:bg-[#DCEAF0] text-[#14213D] rounded-xl transition"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
-                </div>
-
-                {/* Query Form */}
-                <form onSubmit={handleAISubmit} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-bold text-[#14213D] mb-1.5">
-                      What are you shopping for today?
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={aiQuery}
-                      onChange={(e) => setAIQuery(e.target.value)}
-                      placeholder="e.g. Find organic snacks & sweets for 15 guests under ₹1,500..."
-                      className="w-full bg-[#FAF9F6] border border-[#DCEAF0] rounded-xl p-3 text-xs text-[#1F2937] placeholder-[#667085] focus:outline-none focus:border-[#567C8D] focus:ring-1 focus:ring-[#567C8D]"
-                    />
-                  </div>
-
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div className="flex-1">
-                      <div className="flex justify-between text-xs font-bold text-[#14213D] mb-1">
-                        <span>Budget Cap:</span>
-                        <span className="text-[#567C8D]">₹{aiBudget.toLocaleString('en-IN')}</span>
-                      </div>
-                      <input
-                        type="range"
-                        min="200"
-                        max="5000"
-                        step="100"
-                        value={aiBudget}
-                        onChange={(e) => setAIBudget(Number(e.target.value))}
-                        className="w-full accent-[#567C8D] cursor-pointer"
-                      />
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={aiLoading}
-                      className="px-5 py-2.5 bg-[#14213D] hover:bg-[#0B132B] text-white rounded-xl text-xs font-bold transition shadow-md flex items-center justify-center space-x-1.5 cursor-pointer"
-                    >
-                      <Sparkles className="w-4 h-4 text-[#FCA311]" />
-                      <span>{aiLoading ? 'Thinking...' : 'Curate Cart'}</span>
-                    </button>
-                  </div>
-                </form>
-
-                {/* AI Assistant Output Card */}
-                {aiResponse && (
-                  <div className="p-4 bg-[#F5F1E8] rounded-2xl border border-[#DCEAF0] space-y-4 animate-fade-in">
-                    <div className="text-xs text-[#1F2937] leading-relaxed">
-                      <p className="font-medium">{aiResponse.assistant_response}</p>
-                    </div>
-
-                    {/* Suggested Items List */}
-                    <div className="space-y-2">
-                      {(aiResponse.suggested_cart || []).map((item) => (
-                        <div
-                          key={item.product_id}
-                          className="p-2.5 bg-white rounded-xl border border-[#DCEAF0] flex items-center justify-between text-xs shadow-2xs"
-                        >
-                          <div>
-                            <p className="font-bold text-[#14213D]">{item.name}</p>
-                            <p className="text-[10px] text-[#567C8D] font-medium">{item.store_name}</p>
-                          </div>
-                          <span className="font-bold text-[#14213D]">₹{item.price.toLocaleString('en-IN')}</span>
-                        </div>
-                      ))}
-                    </div>
-
-                    {/* Total Price & Confirmation Approval Box */}
-                    <div className="pt-3 border-t border-[#DCEAF0] flex items-center justify-between">
-                      <div>
-                        <p className="text-[10px] text-[#667085]">Calculated Bundle Total:</p>
-                        <p className="text-base font-extrabold text-[#14213D]">₹{(aiResponse.total_price || 0).toLocaleString('en-IN')}</p>
-                      </div>
-
-                      <button
-                        onClick={handleConfirmAICart}
-                        className="px-4 py-2 bg-[#15803D] hover:bg-emerald-800 text-white rounded-xl text-xs font-bold shadow-md transition-all flex items-center space-x-1.5 cursor-pointer"
-                      >
-                        <Check className="w-4 h-4" />
-                        <span>Confirm & Add to Cart</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-              </div>
-            </div>
-          )}
 
           {/* MULTI-SELLER CART & MULTI-STEP CHECKOUT DRAWER */}
           {isCartOpen && (

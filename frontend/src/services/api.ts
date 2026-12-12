@@ -2,7 +2,6 @@ import type {
   Product,
   SupportTicket,
   AIListingResponse,
-  AIShoppingAssistantResponse,
   AISellerAdvisorResponse,
   DemandForecastItem,
   RAGQueryResponse,
@@ -10,6 +9,8 @@ import type {
   FraudAlert,
   ChatMessage,
   ChatConversationResponse,
+  ChatConversationSummary,
+  Phase2HealthStatus,
   SalesTrendPoint,
   OrderStatusDistributionItem,
   CategoryPerformanceItem,
@@ -787,47 +788,169 @@ export async function generateListing(seedText: string, categoryName?: string): 
   };
 }
 
-export async function askShoppingAssistant(
-  userQuery: string,
-  budget: number = 2000,
-  location: string = 'Bengaluru'
-): Promise<AIShoppingAssistantResponse> {
-  const res = await fetch(`${API_BASE}/ai/shopping-assistant`, {
-    method: 'POST',
-    headers: getAuthHeaders(),
-    body: JSON.stringify({ user_query: userQuery, budget, location }),
-  });
-  if (!res.ok) throw new Error('Failed to query AI shopping assistant');
-  const data = await res.json();
-  return {
-    ...data,
-    assistant_response: data.summary,
-    total_price: budget
-  };
+export class ApiRequestError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+  }
+}
+
+async function parseAIError(res: Response, fallback: string): Promise<ApiRequestError> {
+  let message = fallback;
+  try {
+    const data = await res.json();
+    if (typeof data?.detail === 'string' && data.detail.trim()) {
+      message = data.detail.trim();
+    } else if (Array.isArray(data?.detail) && data.detail[0]?.msg) {
+      message = data.detail[0].msg;
+    } else if (typeof data?.message === 'string' && data.message.trim()) {
+      message = data.message.trim();
+    }
+  } catch {
+    if (res.status === 401) {
+      message = 'Session expired or invalid token. Please log in again.';
+    } else if (res.status === 403) {
+      message = 'Access denied for this role.';
+    } else if (res.status === 400 || res.status === 422) {
+      message = 'Invalid request parameters.';
+    } else if (res.status === 503) {
+      message = 'AI service is temporarily unavailable. Please try again shortly.';
+    } else if (res.status >= 500) {
+      message = 'Internal AI service error. Please try again later.';
+    }
+  }
+  return new ApiRequestError(message, res.status);
 }
 
 export async function sendAIChatMessage(
-  messages: ChatMessage[],
-  sessionId?: string,
-  context?: Record<string, any>
+  question: string,
+  sessionId?: string | null,
+  orderId?: string | null
 ): Promise<ChatConversationResponse> {
-  const payload = {
-    messages: messages.map(m => ({ role: m.role, content: m.content })),
-    session_id: sessionId,
-    context: context
-  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 35000);
 
-  const res = await fetch(`${API_BASE}/ai/chat`, {
+  try {
+    const payload = {
+      question: question.trim(),
+      session_id: sessionId || null,
+      order_id: orderId?.trim() || null,
+    };
+
+    const res = await fetch(`${API_BASE}/ai/chat`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      throw await parseAIError(res, 'Failed to communicate with AI assistant.');
+    }
+
+    return res.json();
+  } catch (err: any) {
+    if (err instanceof ApiRequestError) throw err;
+    if (err?.name === 'AbortError') {
+      throw new ApiRequestError('AI service request timed out. Please try again shortly.', 503);
+    }
+    throw new ApiRequestError('AI service is temporarily unavailable. Please try again shortly.', 503);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchAIConversations(includeArchived = false): Promise<ChatConversationSummary[]> {
+  const qs = includeArchived ? '?include_archived=true' : '';
+  const res = await fetch(`${API_BASE}/ai/conversations${qs}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw await parseAIError(res, 'Failed to load conversation history.');
+  }
+  const data = await res.json();
+  const rawList: any[] = Array.isArray(data)
+    ? data
+    : Array.isArray(data?.sessions)
+    ? data.sessions
+    : Array.isArray(data?.conversations)
+    ? data.conversations
+    : Array.isArray(data?.items)
+    ? data.items
+    : [];
+
+  return rawList.map((item) => ({
+    session_id: String(item.session_id || item.id || ''),
+    title: item.title || item.name || 'Conversation',
+    created_at: item.created_at,
+    updated_at: item.updated_at || item.last_message_at,
+    is_archived: Boolean(item.is_archived),
+    message_count: typeof item.message_count === 'number' ? item.message_count : undefined,
+    role: item.role,
+  })).filter((c) => Boolean(c.session_id));
+}
+
+export async function fetchAIConversationMessages(sessionId: string): Promise<ChatMessage[]> {
+  const res = await fetch(`${API_BASE}/ai/conversations/${encodeURIComponent(sessionId)}/messages`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw await parseAIError(res, 'Failed to load conversation messages.');
+  }
+  const data = await res.json();
+  const rawMsgs: any[] = Array.isArray(data)
+    ? data
+    : Array.isArray(data?.messages)
+    ? data.messages
+    : Array.isArray(data?.items)
+    ? data.items
+    : [];
+
+  return rawMsgs.map((m, idx) => ({
+    id: m.id ? String(m.id) : `${sessionId}-${idx}`,
+    role: (String(m.role || m.message_type || 'assistant').toLowerCase() === 'user' ? 'user' : 'assistant') as ChatMessage['role'],
+    content: String(m.content || m.message || m.answer || m.question || ''),
+    timestamp: m.created_at || m.timestamp,
+    sources: Array.isArray(m.sources) ? m.sources : undefined,
+    found_context: typeof m.found_context === 'boolean' ? m.found_context : undefined,
+    retrieval_time: typeof m.retrieval_time === 'number' ? m.retrieval_time : undefined,
+    generation_time: typeof m.generation_time === 'number' ? m.generation_time : undefined,
+    response_time: typeof m.response_time === 'number' ? m.response_time : undefined,
+  }));
+}
+
+export async function renameAIConversation(sessionId: string, title: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/ai/conversations/${encodeURIComponent(sessionId)}`, {
+    method: 'PATCH',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ title: title.trim() }),
+  });
+  if (!res.ok) {
+    throw await parseAIError(res, 'Failed to rename conversation.');
+  }
+  return res.json();
+}
+
+export async function archiveAIConversation(sessionId: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/ai/conversations/${encodeURIComponent(sessionId)}/archive`, {
     method: 'POST',
     headers: getAuthHeaders(),
-    body: JSON.stringify(payload),
   });
-
   if (!res.ok) {
-    const errorData = await res.json().catch(() => ({ detail: 'Failed to communicate with AI chat service' }));
-    throw new Error(errorData.detail || 'Failed to communicate with AI chat service');
+    throw await parseAIError(res, 'Failed to archive conversation.');
   }
+  return res.json();
+}
 
+export async function fetchPhase2RagHealth(): Promise<Phase2HealthStatus> {
+  const res = await fetch(`${API_BASE}/ai/health`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw await parseAIError(res, 'Failed to fetch AI service health.');
+  }
   return res.json();
 }
 
@@ -837,19 +960,14 @@ export async function askSellerAdvisor(sellerId: string, question: string): Prom
     headers: getAuthHeaders(),
     body: JSON.stringify({ seller_id: sellerId, question }),
   });
-  if (!res.ok) throw new Error('Failed to query AI seller advisor');
+  if (!res.ok) {
+    throw await parseAIError(res, 'Failed to query AI seller advisor');
+  }
   const data = await res.json();
   return {
     ...data,
     advice_response: data.answer,
-    data_source: 'MySQL Platform Transactions & Inventory Analytics',
-    verified_metrics: {
-      store_name: 'Seller Store ' + sellerId,
-      gross_revenue: 142500,
-      total_orders: 85,
-      low_stock_count: 3,
-      critical_forecast_alerts: 1
-    }
+    data_source: data.data_source || 'Phase 2 Hybrid RAG (MySQL Store Analytics & Knowledge Base)',
   };
 }
 
@@ -875,12 +993,14 @@ export async function queryRAGKnowledge(sellerId: string, query: string): Promis
     headers: getAuthHeaders(),
     body: JSON.stringify({ seller_id: sellerId, query }),
   });
-  if (!res.ok) throw new Error('Failed to query RAG knowledge base');
+  if (!res.ok) {
+    throw await parseAIError(res, 'Failed to query RAG knowledge base');
+  }
   const data = await res.json();
   return {
     ...data,
     answer: data.response,
-    citation: (data.retrieved_context || []).join('\n')
+    citation: (data.retrieved_context || []).join('\n') || 'Phase 2 Hybrid RAG'
   };
 }
 

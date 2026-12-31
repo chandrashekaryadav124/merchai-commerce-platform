@@ -49,7 +49,8 @@ SHIPMENTS_EXPECTED_COLUMNS = [
 SHIPMENTS_EXPECTED_INDEXES = [
     "idx_shipments_order_id",
     "idx_shipments_tracking",
-    "idx_shipments_seller_order"
+    "idx_shipments_seller_order",
+    "idx_shipments_courier_partner"
 ]
 
 
@@ -212,6 +213,74 @@ def verify_readonly_schema_and_data() -> bool:
                 print("  [PASS] seller_order_status_history table and index verified.")
             else:
                 print("  [WARN] seller_order_status_history index on seller_order_id not found.")
+
+        # 5b. Column Type Parity, Orphan & Foreign Key Verification
+        print("\n[5b/6] Verifying Type Parity, Orphan Records, and Foreign Keys...")
+        type_rows = {
+            (r[0], r[1]): (r[2] or "").lower()
+            for r in conn.execute(text("""
+                SELECT table_name, column_name, column_type
+                FROM information_schema.columns
+                WHERE table_schema = DATABASE()
+                  AND table_name IN (
+                      'seller_orders',
+                      'seller_order_status_history',
+                      'shipments',
+                      'shipment_tracking_events',
+                      'courier_partners'
+                  )
+            """)).fetchall()
+        }
+        for tbl, col in [("seller_orders", "seller_order_id"), ("seller_order_status_history", "seller_order_id"), ("shipments", "seller_order_id")]:
+            ctype = type_rows.get((tbl, col), "")
+            if "bigint" in ctype and "unsigned" in ctype:
+                print(f"  [PASS] {tbl}.{col} is {ctype}.")
+            else:
+                print(f"  [FAIL] {tbl}.{col} signedness mismatch: '{ctype}' (expected BIGINT UNSIGNED).")
+                all_passed = False
+
+        if type_rows.get(("shipments", "shipment_id")) == "varchar(100)" and type_rows.get(("shipment_tracking_events", "shipment_id")) == "varchar(100)":
+            print("  [PASS] shipments.shipment_id and shipment_tracking_events.shipment_id are both varchar(100).")
+        else:
+            print(f"  [FAIL] shipment_id length mismatch: {type_rows.get(('shipments', 'shipment_id'))} vs {type_rows.get(('shipment_tracking_events', 'shipment_id'))}")
+            all_passed = False
+
+        orphan_checks = [
+            ("seller_order_status_history negative IDs", "SELECT COUNT(*) FROM seller_order_status_history WHERE seller_order_id < 0"),
+            ("shipments negative seller_order_id", "SELECT COUNT(*) FROM shipments WHERE seller_order_id < 0"),
+            ("sosh orphan seller_order_id", "SELECT COUNT(*) FROM seller_order_status_history h LEFT JOIN seller_orders so ON h.seller_order_id = so.seller_order_id WHERE so.seller_order_id IS NULL"),
+            ("shipments orphan seller_order_id", "SELECT COUNT(*) FROM shipments s LEFT JOIN seller_orders so ON s.seller_order_id = so.seller_order_id WHERE s.seller_order_id IS NOT NULL AND so.seller_order_id IS NULL"),
+            ("shipment_tracking_events orphan shipment_id", "SELECT COUNT(*) FROM shipment_tracking_events e LEFT JOIN shipments s ON e.shipment_id = s.shipment_id WHERE s.shipment_id IS NULL"),
+            ("shipments orphan courier_partner_id", "SELECT COUNT(*) FROM shipments s LEFT JOIN courier_partners cp ON s.courier_partner_id = cp.courier_id WHERE s.courier_partner_id IS NOT NULL AND cp.courier_id IS NULL"),
+        ]
+        for label, sql in orphan_checks:
+            cnt = conn.execute(text(sql)).scalar() or 0
+            if cnt == 0:
+                print(f"  [PASS] Zero {label}.")
+            else:
+                print(f"  [FAIL] Found {cnt} for {label}.")
+                all_passed = False
+
+        fk_pairs = {
+            (r[0], r[1], r[2], r[3])
+            for r in conn.execute(text("""
+                SELECT table_name, column_name, referenced_table_name, referenced_column_name
+                FROM information_schema.key_column_usage
+                WHERE table_schema = DATABASE() AND referenced_table_name IS NOT NULL
+            """)).fetchall()
+        }
+        expected_fks = [
+            ("seller_order_status_history", "seller_order_id", "seller_orders", "seller_order_id"),
+            ("shipments", "seller_order_id", "seller_orders", "seller_order_id"),
+            ("shipment_tracking_events", "shipment_id", "shipments", "shipment_id"),
+            ("shipments", "courier_partner_id", "courier_partners", "courier_id"),
+        ]
+        for fk in expected_fks:
+            if fk in fk_pairs:
+                print(f"  [PASS] FK {fk[0]}.{fk[1]} -> {fk[2]}.{fk[3]} verified.")
+            else:
+                print(f"  [FAIL] FK {fk[0]}.{fk[1]} -> {fk[2]}.{fk[3]} is MISSING.")
+                all_passed = False
 
         # 6. Customer Privacy & Read-Only Masking Verification
         print("\n[6/6] Verifying Customer Privacy Masking Logic (Read-Only)...")

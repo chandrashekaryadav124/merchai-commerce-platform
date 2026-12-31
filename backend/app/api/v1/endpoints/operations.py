@@ -450,7 +450,9 @@ def update_operations_shipment_status(
     if not shp:
         raise HTTPException(status_code=404, detail="Shipment not found.")
 
-    target_status = payload.new_status.strip().upper()
+    target_status = (payload.new_status or "").strip().upper()
+    if not target_status:
+        raise HTTPException(status_code=400, detail="Shipment status cannot be blank.")
     now = datetime.now()
 
     shp.delivery_status = target_status
@@ -522,12 +524,16 @@ def add_shipment_tracking_event(
     if not shp:
         raise HTTPException(status_code=404, detail="Shipment not found.")
 
+    clean_status = (payload.status or "").strip().upper()
+    if not clean_status:
+        raise HTTPException(status_code=400, detail="Checkpoint event status cannot be blank.")
+
     evt = ShipmentTrackingEvent(
         event_id=f"EVT-{uuid.uuid4().hex[:8]}",
         shipment_id=shp.shipment_id,
-        status=payload.status.upper(),
-        location=payload.location,
-        notes=payload.notes
+        status=clean_status,
+        location=payload.location.strip() if payload.location and payload.location.strip() else None,
+        notes=payload.notes.strip() if payload.notes and payload.notes.strip() else None
     )
     db.add(evt)
     db.commit()

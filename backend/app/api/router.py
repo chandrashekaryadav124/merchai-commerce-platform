@@ -11,6 +11,7 @@ from app.api.v1.endpoints import (
     operations,
     customer_account,
     ai,
+    shopping_agent,
     address,
     cart,
     checkout
@@ -35,4 +36,5 @@ api_router.include_router(analytics.router, prefix="/api/v1", tags=["Analytics"]
 api_router.include_router(admin.router, prefix="/api/v1/admin", tags=["Admin Governance"])
 api_router.include_router(operations.router, prefix="/api/v1/operations", tags=["Operations Logistics"])
 api_router.include_router(ai.router, prefix="/api/v1/ai", tags=["AI Copilot Services"])
+api_router.include_router(shopping_agent.router, prefix="/api/v1/shopping-agent", tags=["AI Shopping Agent"])
 

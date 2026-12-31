@@ -42,7 +42,7 @@ DEFAULT_COURIERS = [
 ]
 
 SHIPMENTS_NEW_COLUMNS: List[Tuple[str, str]] = [
-    ("seller_order_id", "BIGINT NULL"),
+    ("seller_order_id", "BIGINT UNSIGNED NULL"),
     ("seller_id", "VARCHAR(64) NULL"),
     ("courier_partner_id", "VARCHAR(64) NULL"),
     ("courier_name", "VARCHAR(100) NULL"),
@@ -58,6 +58,42 @@ SHIPMENTS_REQUIRED_INDEXES: List[Tuple[str, str]] = [
     ("idx_shipments_order_id", "order_id"),
     ("idx_shipments_tracking", "tracking_number"),
     ("idx_shipments_seller_order", "seller_order_id"),
+    ("idx_shipments_courier_partner", "courier_partner_id"),
+]
+
+REQUIRED_FOREIGN_KEYS: List[Tuple[str, str, str, str, str, str]] = [
+    (
+        "fk_sosh_seller_order",
+        "seller_order_status_history",
+        "seller_order_id",
+        "seller_orders",
+        "seller_order_id",
+        "ON DELETE RESTRICT ON UPDATE CASCADE",
+    ),
+    (
+        "fk_shipments_seller_order",
+        "shipments",
+        "seller_order_id",
+        "seller_orders",
+        "seller_order_id",
+        "ON DELETE SET NULL ON UPDATE CASCADE",
+    ),
+    (
+        "fk_ste_shipment",
+        "shipment_tracking_events",
+        "shipment_id",
+        "shipments",
+        "shipment_id",
+        "ON DELETE RESTRICT ON UPDATE CASCADE",
+    ),
+    (
+        "fk_shipments_courier_partner",
+        "shipments",
+        "courier_partner_id",
+        "courier_partners",
+        "courier_id",
+        "ON DELETE RESTRICT ON UPDATE CASCADE",
+    ),
 ]
 
 
@@ -206,6 +242,101 @@ def inspect_schema_state(conn) -> Dict[str, Any]:
     # 6. seller_order_status_history
     state["seller_order_status_history_exists"] = "seller_order_status_history" in tables
 
+    # 7. Column signedness / length parity & FK preflight checks
+    col_types = {}
+    col_collations = {}
+    for row in conn.execute(text("""
+        SELECT table_name, column_name, column_type, collation_name
+        FROM information_schema.columns
+        WHERE table_schema = DATABASE()
+          AND table_name IN (
+              'seller_orders',
+              'seller_order_status_history',
+              'shipments',
+              'shipment_tracking_events',
+              'courier_partners'
+          )
+    """)).fetchall():
+        col_types[(row[0], row[1])] = (row[2] or "").lower()
+        col_collations[(row[0], row[1])] = (row[3] or "").lower()
+
+    state["col_types"] = col_types
+    state["col_collations"] = col_collations
+    state["sosh_seller_order_id_unsigned"] = (
+        "unsigned" in col_types.get(("seller_order_status_history", "seller_order_id"), "")
+    )
+    state["shipments_seller_order_id_unsigned"] = (
+        "unsigned" in col_types.get(("shipments", "seller_order_id"), "")
+    )
+
+    # Check TiDB / MySQL foreign key support
+    db_version = str(conn.execute(text("SELECT VERSION()")).scalar() or "")
+    state["db_version"] = db_version
+    tidb_fk_var = conn.execute(text("SHOW VARIABLES LIKE 'tidb_enable_foreign_key'")).fetchone()
+    if tidb_fk_var is not None:
+        state["fk_supported"] = str(tidb_fk_var[1]).strip().upper() in ("ON", "1", "TRUE")
+        state["tidb_enable_foreign_key"] = str(tidb_fk_var[1]).strip()
+    else:
+        state["fk_supported"] = True
+        state["tidb_enable_foreign_key"] = "N/A (MySQL)"
+
+    # Inspect existing foreign keys by (table, column, ref_table, ref_column)
+    existing_fk_pairs = set()
+    for row in conn.execute(text("""
+        SELECT table_name, column_name, referenced_table_name, referenced_column_name
+        FROM information_schema.key_column_usage
+        WHERE table_schema = DATABASE()
+          AND referenced_table_name IS NOT NULL
+    """)).fetchall():
+        existing_fk_pairs.add((row[0], row[1], row[2], row[3]))
+    state["existing_fk_pairs"] = existing_fk_pairs
+    state["missing_foreign_keys"] = [
+        fk for fk in REQUIRED_FOREIGN_KEYS if (fk[1], fk[2], fk[3], fk[4]) not in existing_fk_pairs
+    ]
+
+    # Negative IDs & orphan safety checks (zero-data-loss preflight)
+    neg_sosh = 0
+    neg_ship = 0
+    orphan_sosh = 0
+    orphan_ship_so = 0
+    orphan_ste = 0
+    orphan_ship_cp = 0
+    if state["seller_order_status_history_exists"] and "seller_orders" in tables:
+        neg_sosh = conn.execute(text("SELECT COUNT(*) FROM seller_order_status_history WHERE seller_order_id < 0")).scalar() or 0
+        orphan_sosh = conn.execute(text("""
+            SELECT COUNT(*) FROM seller_order_status_history h
+            LEFT JOIN seller_orders so ON h.seller_order_id = so.seller_order_id
+            WHERE so.seller_order_id IS NULL
+        """)).scalar() or 0
+    if "shipments" in tables and "seller_orders" in tables and "seller_order_id" in state.get("shipments_columns", []):
+        neg_ship = conn.execute(text("SELECT COUNT(*) FROM shipments WHERE seller_order_id < 0")).scalar() or 0
+        orphan_ship_so = conn.execute(text("""
+            SELECT COUNT(*) FROM shipments s
+            LEFT JOIN seller_orders so ON s.seller_order_id = so.seller_order_id
+            WHERE s.seller_order_id IS NOT NULL AND so.seller_order_id IS NULL
+        """)).scalar() or 0
+    if state["shipment_tracking_events_exists"] and "shipments" in tables:
+        orphan_ste = conn.execute(text("""
+            SELECT COUNT(*) FROM shipment_tracking_events e
+            LEFT JOIN shipments s ON e.shipment_id = s.shipment_id
+            WHERE s.shipment_id IS NULL
+        """)).scalar() or 0
+    if "shipments" in tables and state["courier_partners_exists"] and "courier_partner_id" in state.get("shipments_columns", []):
+        orphan_ship_cp = conn.execute(text("""
+            SELECT COUNT(*) FROM shipments s
+            LEFT JOIN courier_partners cp ON s.courier_partner_id = cp.courier_id
+            WHERE s.courier_partner_id IS NOT NULL AND cp.courier_id IS NULL
+        """)).scalar() or 0
+
+    state["safety_anomalies"] = {
+        "neg_sosh_seller_order_id": neg_sosh,
+        "neg_shipments_seller_order_id": neg_ship,
+        "orphan_sosh_seller_order_id": orphan_sosh,
+        "orphan_shipments_seller_order_id": orphan_ship_so,
+        "orphan_ste_shipment_id": orphan_ste,
+        "orphan_shipments_courier_partner_id": orphan_ship_cp,
+    }
+
     # Evaluate overall migration state
     applied_checks = []
     pending_checks = []
@@ -215,10 +346,15 @@ def inspect_schema_state(conn) -> Dict[str, Any]:
     else:
         pending_checks.append("seller_orders.status VARCHAR(50)")
 
-    if state["shipments_has_pk"] and not state["shipments_missing_cols"] and not state["shipments_missing_indexes"]:
-        applied_checks.append("shipments PK, columns & indexes")
+    if (
+        state["shipments_has_pk"]
+        and not state["shipments_missing_cols"]
+        and not state["shipments_missing_indexes"]
+        and state["shipments_seller_order_id_unsigned"]
+    ):
+        applied_checks.append("shipments PK, unsigned seller_order_id, columns & indexes")
     else:
-        pending_checks.append("shipments PK, columns & indexes")
+        pending_checks.append("shipments PK, unsigned seller_order_id, columns & indexes")
 
     if state["courier_partners_exists"]:
         applied_checks.append("courier_partners table")
@@ -230,15 +366,20 @@ def inspect_schema_state(conn) -> Dict[str, Any]:
     else:
         pending_checks.append("shipment_tracking_events table")
 
-    if state["seller_order_status_history_exists"]:
-        applied_checks.append("seller_order_status_history table")
+    if state["seller_order_status_history_exists"] and state["sosh_seller_order_id_unsigned"]:
+        applied_checks.append("seller_order_status_history table (unsigned seller_order_id)")
     else:
-        pending_checks.append("seller_order_status_history table")
+        pending_checks.append("seller_order_status_history table (unsigned seller_order_id)")
 
     if state["courier_partners_exists"] and not state["missing_couriers"]:
         applied_checks.append("courier partners seeding")
     else:
         pending_checks.append("courier partners seeding")
+
+    if not state["missing_foreign_keys"]:
+        applied_checks.append("Sprint 0.4 foreign key constraints")
+    else:
+        pending_checks.append("Sprint 0.4 foreign key constraints")
 
     state["applied_checks"] = applied_checks
     state["pending_checks"] = pending_checks
@@ -283,6 +424,16 @@ def run_migration(check_only: bool = False, confirm_production: bool = False, ba
                 f"PREFLIGHT SAFETY CHECK FAILED: Found {len(dups)} duplicate shipment_id values in shipments. "
                 f"Cannot apply PRIMARY KEY without manual deduplication: {dups[:5]}"
             )
+
+        anomalies = {k: v for k, v in (pre_state.get("safety_anomalies") or {}).items() if v}
+        if anomalies:
+            raise RuntimeError(
+                f"PREFLIGHT SAFETY CHECK FAILED: Found negative IDs or orphan rows ({anomalies}). "
+                "Resolve anomalies manually before applying UNSIGNED / FOREIGN KEY constraints."
+            )
+
+        print(f"Database Version:         {pre_state.get('db_version')}")
+        print(f"FK Enforcement Support:   {pre_state.get('fk_supported')} (tidb_enable_foreign_key={pre_state.get('tidb_enable_foreign_key')})")
 
         if check_only:
             print("\n[+] Check-only mode completed. No DDL operations executed.")
@@ -333,6 +484,11 @@ def run_migration(check_only: bool = False, confirm_production: bool = False, ba
                     print(f"  Adding missing column '{col_name}' ({col_def}) to shipments...")
                     conn.execute(text(f"ALTER TABLE shipments ADD COLUMN {col_name} {col_def};"))
 
+            # Align shipments.seller_order_id signedness to BIGINT UNSIGNED NULL
+            if not pre_state["shipments_seller_order_id_unsigned"]:
+                print("  Modifying shipments.seller_order_id to BIGINT UNSIGNED NULL...")
+                conn.execute(text("ALTER TABLE shipments MODIFY COLUMN seller_order_id BIGINT UNSIGNED NULL;"))
+
             # Missing indexes
             existing_indexes = [
                 r[0] for r in conn.execute(text("""
@@ -352,7 +508,7 @@ def run_migration(check_only: bool = False, confirm_production: bool = False, ba
                 CREATE TABLE IF NOT EXISTS shipments (
                     shipment_id VARCHAR(100) NOT NULL PRIMARY KEY,
                     order_id VARCHAR(255) NULL,
-                    seller_order_id BIGINT NULL,
+                    seller_order_id BIGINT UNSIGNED NULL,
                     seller_id VARCHAR(64) NULL,
                     warehouse_city TEXT NULL,
                     delivery_city TEXT NULL,
@@ -374,7 +530,8 @@ def run_migration(check_only: bool = False, confirm_production: bool = False, ba
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                     INDEX idx_shipments_order_id (order_id),
                     INDEX idx_shipments_tracking (tracking_number),
-                    INDEX idx_shipments_seller_order (seller_order_id)
+                    INDEX idx_shipments_seller_order (seller_order_id),
+                    INDEX idx_shipments_courier_partner (courier_partner_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
             """))
             print("  PASS: shipments table created.")
@@ -409,12 +566,12 @@ def run_migration(check_only: bool = False, confirm_production: bool = False, ba
         """))
         print("  PASS: shipment_tracking_events table verified.")
 
-        # 5. Create seller_order_status_history table
+        # 5. Create & align seller_order_status_history table
         print("\n5. Inspecting & Creating seller_order_status_history table...")
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS seller_order_status_history (
                 history_id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                seller_order_id BIGINT NOT NULL,
+                seller_order_id BIGINT UNSIGNED NOT NULL,
                 previous_status VARCHAR(50) NULL,
                 new_status VARCHAR(50) NOT NULL,
                 changed_by VARCHAR(64) NULL,
@@ -423,6 +580,9 @@ def run_migration(check_only: bool = False, confirm_production: bool = False, ba
                 INDEX idx_sosh_seller_order_id (seller_order_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
         """))
+        if pre_state["seller_order_status_history_exists"] and not pre_state["sosh_seller_order_id_unsigned"]:
+            print("  Modifying seller_order_status_history.seller_order_id to BIGINT UNSIGNED NOT NULL...")
+            conn.execute(text("ALTER TABLE seller_order_status_history MODIFY COLUMN seller_order_id BIGINT UNSIGNED NOT NULL;"))
         print("  PASS: seller_order_status_history table verified.")
 
         # 6. Seed courier partners (safe check by unique code)
@@ -440,6 +600,31 @@ def run_migration(check_only: bool = False, confirm_production: bool = False, ba
                 print(f"  [+] Seeded {name} ({code})")
             else:
                 print(f"  [=] Exists: {name} ({code}) - preserved unchanged.")
+
+        # 7. Apply Sprint 0.4 Foreign Key constraints (when supported & collations match)
+        print("\n7. Inspecting & Applying Sprint 0.4 Foreign Key constraints...")
+        post_col_state = inspect_schema_state(conn)
+        if post_col_state["missing_foreign_keys"]:
+            if not post_col_state["fk_supported"]:
+                raise RuntimeError(
+                    "FOREIGN KEY MIGRATION BLOCKED: Target TiDB instance reports tidb_enable_foreign_key=OFF. "
+                    "Enable tidb_enable_foreign_key=ON (TiDB v6.6+) before adding foreign keys."
+                )
+            col_collations = post_col_state["col_collations"]
+            for fk_name, child_tbl, child_col, parent_tbl, parent_col, ref_actions in post_col_state["missing_foreign_keys"]:
+                c_coll = col_collations.get((child_tbl, child_col), "")
+                p_coll = col_collations.get((parent_tbl, parent_col), "")
+                if c_coll and p_coll and c_coll != p_coll:
+                    raise RuntimeError(
+                        f"FOREIGN KEY MIGRATION BLOCKED: Collation mismatch between "
+                        f"{child_tbl}.{child_col} ({c_coll}) and {parent_tbl}.{parent_col} ({p_coll}) for {fk_name}."
+                    )
+                print(f"  Adding foreign key {fk_name}: {child_tbl}.{child_col} -> {parent_tbl}.{parent_col} ({ref_actions})...")
+                conn.execute(text(
+                    f"ALTER TABLE {child_tbl} ADD CONSTRAINT {fk_name} "
+                    f"FOREIGN KEY ({child_col}) REFERENCES {parent_tbl} ({parent_col}) {ref_actions};"
+                ))
+        print("  PASS: All Sprint 0.4 foreign key constraints verified.")
 
         # PHASE 3: POSTFLIGHT VERIFICATION
         print("\n--- PHASE 3: POSTFLIGHT VERIFICATION PASS ---")

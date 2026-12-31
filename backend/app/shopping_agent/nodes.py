@@ -1,0 +1,550 @@
+import json
+import logging
+import re
+from typing import Any, Dict, List, Optional
+from fastapi import HTTPException
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
+
+from app.shopping_agent.config import get_shopping_agent_llm
+from app.shopping_agent.prompts import (
+    INTENT_AND_PARAM_EXTRACTION_PROMPT,
+    RESPONSE_GENERATION_PROMPT,
+)
+from app.shopping_agent.state import AgentRuntimeContext, ShoppingAgentState
+from app.shopping_agent.tools import (
+    analyze_product_reviews_tool,
+    compare_products_tool,
+    get_customer_preferences_tool,
+    get_product_details_tool,
+    query_policy_and_orders_rag_tool,
+    search_products_tool,
+)
+
+logger = logging.getLogger(__name__)
+
+VALID_INTENTS = {
+    "product_search",
+    "product_details",
+    "review_analysis",
+    "product_comparison",
+    "personalized_recommendation",
+    "policy_and_orders_rag",
+    "general_clarification",
+}
+
+
+def _get_runtime(config: RunnableConfig) -> AgentRuntimeContext:
+    configurable = config.get("configurable", {}) if isinstance(config, dict) else {}
+    runtime = configurable.get("runtime")
+    if not isinstance(runtime, AgentRuntimeContext):
+        raise RuntimeError("Missing AgentRuntimeContext in LangGraph configurable.")
+    return runtime
+
+
+def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
+    clean = (raw_text or "").strip()
+    if clean.startswith("```"):
+        clean = re.sub(r"^```(?:json)?\s*", "", clean)
+        clean = re.sub(r"\s*```$", "", clean)
+    start = clean.find("{")
+    end = clean.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(clean[start : end + 1])
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _heuristic_extract_intent(message: str, context: Dict[str, Any]) -> Dict[str, Any]:
+    low = (message or "").lower()
+
+    # Extract explicit product IDs like PRD-123, PROD123, PRD-ACT-001
+    explicit_ids = re.findall(r"\b(?:PRD|PROD)[A-Z0-9\-_]{2,}\b", message.upper())
+    has_category_compare = bool(
+        re.search(
+            r"\bcompare\b.*\b(laptop|laptops|smartphone|smartphones|phone|phones|shoe|shoes|watch|watches|headphone|headphones)\b",
+            low,
+        )
+    )
+    ctx_pid = context.get("current_product_id") or context.get("product_id")
+    if (
+        not has_category_compare
+        and isinstance(ctx_pid, str)
+        and ctx_pid.strip()
+        and ctx_pid.strip() not in explicit_ids
+    ):
+        explicit_ids.append(ctx_pid.strip())
+
+    ctx_pids = context.get("product_ids")
+    if isinstance(ctx_pids, list):
+        for p in ctx_pids:
+            if isinstance(p, str) and p.strip() and p.strip() not in explicit_ids:
+                explicit_ids.append(p.strip())
+
+    max_price: Optional[float] = None
+    min_price: Optional[float] = None
+    m_under = re.search(r"(?:under|below|less than|within|budget(?: of)?)\s*(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)", low)
+    if m_under:
+        max_price = float(m_under.group(1))
+    m_over = re.search(r"(?:above|over|more than|min(?:imum)?)\s*(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)", low)
+    if m_over:
+        min_price = float(m_over.group(1))
+
+    min_rating: Optional[float] = None
+    if any(phrase in low for phrase in ("good rating", "good ratings", "high rating", "highly rated", "top rated")):
+        min_rating = 4.0
+
+    # Intent rules
+    if any(k in low for k in ("return policy", "delivery policy", "shipping policy", "refund policy", "cancellation policy", "policy", "faq", "track my order", "where is my order", "my order status")):
+        intent = "policy_and_orders_rag"
+    elif any(k in low for k in ("compare", "comparison", " vs ", "versus", "difference between")):
+        intent = "product_comparison"
+    elif any(k in low for k in ("dislike", "complain", "negative", "pros and cons", "customer review", "reviews", "feedback", "sentiment", "what do customers")):
+        intent = "review_analysis"
+    elif any(k in low for k in ("based on my preferences", "for me", "my preferences", "my history", "personalized", "taste")):
+        intent = "personalized_recommendation"
+    elif any(k in low for k in ("features of", "specifications", "specs of", "details of", "tell me about", "this product")) or (len(explicit_ids) == 1 and not any(k in low for k in ("compare", "review", "dislike"))):
+        intent = "product_details"
+    elif any(k in low for k in ("show", "find", "search", "best", "under", "cheap", "recommend", "looking for", "buy", "phone", "smartphone", "laptop", "shoe", "watch", "headphone")):
+        intent = "product_search"
+    else:
+        intent = "general_clarification"
+
+    # Parse compare product names like "compare X and Y" or "X vs Y"
+    product_names: List[str] = []
+    if intent == "product_comparison":
+        m_vs = re.search(r"compare\s+(.+?)\s+(?:and|vs|versus|with)\s+(.+?)(?:[?.!]|$)", message, re.IGNORECASE)
+        if m_vs:
+            product_names = [m_vs.group(1).strip(), m_vs.group(2).strip()]
+
+    return {
+        "intent": intent,
+        "keywords": message.strip(),
+        "category": None,
+        "brand": None,
+        "max_price": max_price,
+        "min_price": min_price,
+        "min_rating": min_rating,
+        "product_ids": explicit_ids,
+        "product_names": product_names,
+    }
+
+
+def intent_detection_node(state: ShoppingAgentState, config: RunnableConfig) -> Dict[str, Any]:
+    message = state.get("message", "")
+    context = state.get("context") or {}
+    heuristic = _heuristic_extract_intent(message, context)
+
+    extracted = dict(heuristic)
+    try:
+        llm = get_shopping_agent_llm(temperature=0.0, max_tokens=600)
+        safe_ctx_hint = {
+            k: context[k]
+            for k in ("current_product_id", "product_id", "product_ids", "product_name")
+            if k in context
+        }
+        user_payload = json.dumps({"message": message, "ui_context": safe_ctx_hint}, ensure_ascii=False)
+        resp = llm.invoke(
+            [
+                SystemMessage(content=INTENT_AND_PARAM_EXTRACTION_PROMPT),
+                HumanMessage(content=user_payload),
+            ]
+        )
+        raw_content = getattr(resp, "content", "")
+        if isinstance(raw_content, list):
+            raw_content = " ".join(str(p) for p in raw_content)
+        parsed = _extract_json_object(str(raw_content))
+        if parsed:
+            llm_intent = str(parsed.get("intent") or "").strip()
+            if llm_intent in VALID_INTENTS:
+                extracted["intent"] = llm_intent
+            for key in ("keywords", "category", "brand"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    extracted[key] = val.strip()
+            for num_key in ("max_price", "min_price", "min_rating"):
+                val = parsed.get(num_key)
+                if isinstance(val, (int, float)) and extracted.get(num_key) is None:
+                    extracted[num_key] = float(val)
+            for list_key in ("product_ids", "product_names"):
+                val = parsed.get(list_key)
+                if isinstance(val, list):
+                    merged_vals = list(extracted.get(list_key) or [])
+                    for entry in val:
+                        if isinstance(entry, str) and entry.strip() and entry.strip() not in merged_vals:
+                            merged_vals.append(entry.strip())
+                    extracted[list_key] = merged_vals
+    except Exception as exc:
+        logger.warning("Intent detection LLM call fell back to deterministic extractor (%s).", type(exc).__name__)
+
+    return {
+        "intent": extracted["intent"],
+        "extracted_params": extracted,
+    }
+
+
+def tool_selection_node(state: ShoppingAgentState) -> Dict[str, Any]:
+    intent = state.get("intent", "general_clarification")
+    params = state.get("extracted_params") or {}
+
+    if intent == "product_search":
+        tools = ["search_products_tool"]
+    elif intent == "product_details":
+        tools = ["get_product_details_tool"]
+    elif intent == "review_analysis":
+        tools = ["analyze_product_reviews_tool", "get_product_details_tool"]
+    elif intent == "product_comparison":
+        tools = ["compare_products_tool"]
+    elif intent == "personalized_recommendation":
+        tools = ["get_customer_preferences_tool", "search_products_tool"]
+    elif intent == "policy_and_orders_rag":
+        tools = ["query_policy_and_orders_rag_tool"]
+    else:
+        has_search_hint = bool(
+            (params.get("brand") or params.get("category") or params.get("max_price") is not None)
+        )
+        tools = ["search_products_tool"] if has_search_hint else []
+
+    return {"selected_tools": tools}
+
+
+def tool_execution_node(state: ShoppingAgentState, config: RunnableConfig) -> Dict[str, Any]:
+    runtime = _get_runtime(config)
+    selected_tools = state.get("selected_tools") or []
+    params = state.get("extracted_params") or {}
+    context = state.get("context") or {}
+    message = state.get("message", "")
+
+    tool_results: Dict[str, Any] = {}
+    tools_used: List[str] = []
+    tool_errors: List[str] = []
+
+    pids = params.get("product_ids") or []
+    pnames = params.get("product_names") or []
+    history = state.get("session_history") or {}
+    recent_pids = history.get("recent_product_ids") or []
+    target_pid = pids[0] if pids else (context.get("current_product_id") or context.get("product_id"))
+    target_pname = pnames[0] if pnames else context.get("product_name")
+    referential_followup = bool(
+        re.search(r"\b(it|this|that|them|these|those|first|above|same)\b", (message or "").lower())
+    )
+
+    for tool_name in selected_tools:
+        try:
+            if tool_name == "get_customer_preferences_tool":
+                tool_results[tool_name] = get_customer_preferences_tool(runtime.db, runtime.current_user)
+                tools_used.append(tool_name)
+
+            elif tool_name == "search_products_tool":
+                pref_data = tool_results.get("get_customer_preferences_tool") or {}
+                search_cat = params.get("category")
+                search_brand = params.get("brand")
+                search_query = params.get("keywords") or message
+                search_sort = "rating" if params.get("min_rating") else "relevance"
+                max_price = params.get("max_price")
+
+                if state.get("intent") == "personalized_recommendation":
+                    search_sort = "rating"
+                    if pref_data.get("available"):
+                        if not search_cat and pref_data.get("preferred_categories"):
+                            search_cat = pref_data["preferred_categories"][0]
+                        if not search_brand and pref_data.get("preferred_brands"):
+                            search_brand = pref_data["preferred_brands"][0]
+                        search_query = ""
+                    else:
+                        search_query = ""
+
+                tool_results[tool_name] = search_products_tool(
+                    db=runtime.db,
+                    query=search_query,
+                    category=search_cat,
+                    brand=search_brand,
+                    min_price=params.get("min_price"),
+                    max_price=max_price,
+                    min_rating=params.get("min_rating"),
+                    sort_by=search_sort,
+                )
+                tools_used.append(tool_name)
+
+            elif tool_name == "get_product_details_tool":
+                det_res = get_product_details_tool(
+                    db=runtime.db,
+                    product_id=target_pid,
+                    product_name=target_pname or (None if target_pid else message),
+                )
+                if not det_res.get("found") and not target_pid and not target_pname and recent_pids and referential_followup:
+                    det_res = get_product_details_tool(db=runtime.db, product_id=recent_pids[0])
+                tool_results[tool_name] = det_res
+                tools_used.append(tool_name)
+
+            elif tool_name == "analyze_product_reviews_tool":
+                rev_res = analyze_product_reviews_tool(
+                    db=runtime.db,
+                    product_id=target_pid,
+                    product_name=target_pname or (None if target_pid else message),
+                )
+                if not rev_res.get("found") and not target_pid and not target_pname and recent_pids and referential_followup:
+                    rev_res = analyze_product_reviews_tool(db=runtime.db, product_id=recent_pids[0])
+                tool_results[tool_name] = rev_res
+                tools_used.append(tool_name)
+
+            elif tool_name == "compare_products_tool":
+                cmp_pids = pids if pids else (recent_pids[:2] if (not pnames and len(recent_pids) >= 2 and referential_followup) else [])
+                tool_results[tool_name] = compare_products_tool(
+                    db=runtime.db,
+                    product_ids=cmp_pids,
+                    product_names=pnames,
+                    query=params.get("keywords") or message,
+                    category=params.get("category"),
+                )
+                tools_used.append(tool_name)
+
+            elif tool_name == "query_policy_and_orders_rag_tool":
+                tool_results[tool_name] = query_policy_and_orders_rag_tool(
+                    question=message,
+                    current_user=runtime.current_user,
+                    token=runtime.token,
+                    session_id=state.get("rag_session_id"),
+                )
+                tools_used.append(tool_name)
+
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Shopping agent tool '%s' failed (%s).", tool_name, type(exc).__name__)
+            tool_errors.append(f"{tool_name} failed safely ({type(exc).__name__}).")
+            tool_results[tool_name] = {"error": "Tool execution failed safely."}
+
+    return {
+        "tool_results": tool_results,
+        "tools_used": tools_used,
+        "validation_warnings": tool_errors,
+    }
+
+
+def result_validation_node(state: ShoppingAgentState) -> Dict[str, Any]:
+    tool_results = state.get("tool_results") or {}
+    warnings = list(state.get("validation_warnings") or [])
+    validated_data: Dict[str, Any] = {}
+    products_out: List[Dict[str, Any]] = []
+    seen_pids = set()
+    comparison_out: Optional[Dict[str, Any]] = None
+    review_out: Optional[Dict[str, Any]] = None
+    sources_out: List[Any] = []
+    session_id = state.get("session_id", "")
+    rag_session_id = state.get("rag_session_id")
+    rag_session_verified = False
+    status_val = "ok"
+    error_val: Optional[str] = None
+
+    if "search_products_tool" in tool_results:
+        sr = tool_results["search_products_tool"]
+        if sr.get("error"):
+            status_val = "degraded"
+            error_val = sr["error"]
+        else:
+            valid_items = [p for p in sr.get("products", []) if p.get("is_available")]
+            validated_data["search_results"] = {
+                "found": len(valid_items) > 0,
+                "total_matched": len(valid_items),
+                "products": valid_items,
+                "filters_applied": sr.get("filters_applied"),
+            }
+            for p in valid_items:
+                if p["product_id"] not in seen_pids:
+                    seen_pids.add(p["product_id"])
+                    products_out.append(p)
+
+    if "get_product_details_tool" in tool_results:
+        dr = tool_results["get_product_details_tool"]
+        if dr.get("error"):
+            status_val = "degraded"
+            error_val = dr["error"]
+        else:
+            validated_data["product_details"] = dr
+            prod = dr.get("product")
+            if prod and prod.get("product_id") not in seen_pids:
+                seen_pids.add(prod["product_id"])
+                products_out.append(prod)
+            if dr.get("unavailable_reason"):
+                warnings.append(dr["unavailable_reason"])
+
+    if "analyze_product_reviews_tool" in tool_results:
+        rr = tool_results["analyze_product_reviews_tool"]
+        if rr.get("error"):
+            status_val = "degraded"
+            error_val = rr["error"]
+        else:
+            validated_data["review_analysis"] = rr
+            review_out = rr
+
+    if "compare_products_tool" in tool_results:
+        cr = tool_results["compare_products_tool"]
+        if cr.get("error"):
+            status_val = "degraded"
+            error_val = cr["error"]
+        else:
+            validated_data["comparison"] = cr
+            comparison_out = {
+                "found": cr.get("found", False),
+                "comparison_table": cr.get("comparison_table", []),
+                "highlights": cr.get("highlights", {}),
+                "reason": cr.get("reason"),
+            }
+            for p in cr.get("products", []):
+                if p["product_id"] not in seen_pids:
+                    seen_pids.add(p["product_id"])
+                    products_out.append(p)
+
+    if "get_customer_preferences_tool" in tool_results:
+        pr = tool_results["get_customer_preferences_tool"]
+        validated_data["customer_preferences"] = pr
+        if not pr.get("available"):
+            warnings.append(pr.get("reason", "Customer preference history unavailable."))
+
+    if "query_policy_and_orders_rag_tool" in tool_results:
+        rag = tool_results["query_policy_and_orders_rag_tool"]
+        validated_data["rag_response"] = rag
+        if rag.get("ok"):
+            sources_out = list(rag.get("sources") or [])
+            if rag.get("session_id"):
+                rag_session_id = str(rag["session_id"])
+                rag_session_verified = True
+        else:
+            status_val = "degraded"
+            error_val = str(rag.get("error") or "Policy & order RAG service is temporarily unavailable.")
+            warnings.append(error_val)
+
+    return {
+        "validated_data": validated_data,
+        "validation_warnings": warnings,
+        "products": products_out,
+        "comparison": comparison_out,
+        "review_analysis": review_out,
+        "sources": sources_out,
+        "session_id": session_id,
+        "rag_session_id": rag_session_id,
+        "rag_session_verified": rag_session_verified,
+        "status": status_val,
+        "error": error_val,
+    }
+
+
+def _build_grounded_fallback_answer(state: ShoppingAgentState) -> str:
+    intent = state.get("intent", "general_clarification")
+    validated = state.get("validated_data") or {}
+    products = state.get("products") or []
+
+    if intent == "policy_and_orders_rag":
+        rag = validated.get("rag_response") or {}
+        if rag.get("ok") and rag.get("answer"):
+            return str(rag["answer"])
+        return rag.get("error") or "Our policy and order assistant is temporarily unavailable. Please try again shortly."
+
+    if intent == "review_analysis":
+        rev = validated.get("review_analysis") or {}
+        if not rev.get("found"):
+            return "I could not find a matching product to analyze customer reviews."
+        if rev.get("total_reviews", 0) == 0:
+            return f"There are currently no written customer review records for **{rev.get('product_name')}**."
+        neg_themes = ", ".join(rev.get("negative_themes") or []) or "none identified"
+        pos_themes = ", ".join(rev.get("positive_themes") or []) or "none identified"
+        return (
+            f"Based on **{rev['total_reviews']}** verified database reviews for **{rev['product_name']}** "
+            f"(average rating: **{rev.get('average_rating')}**/5):\n"
+            f"- **Positive themes:** {pos_themes}\n"
+            f"- **Negative / dislike themes:** {neg_themes}"
+        )
+
+    if intent == "product_comparison":
+        comp = validated.get("comparison") or {}
+        if not comp.get("found"):
+            return comp.get("reason") or "I need at least two matching products in our catalog to compare."
+        lines = ["Here is a verified side-by-side comparison from our catalog:"]
+        for row in comp.get("comparison_table", []):
+            lines.append(
+                f"- **{row['product_name']}** ({row.get('brand') or 'Brand N/A'}): "
+                f"₹{row.get('effective_price')}, Rating: {row.get('rating_average') or 'N/A'}, "
+                f"Stock: {row.get('stock_quantity')}"
+            )
+        return "\n".join(lines)
+
+    if products:
+        lines = [f"Found **{len(products)}** verified matching product(s):"]
+        for p in products[:5]:
+            avail = f"In stock ({p['stock_quantity']})" if p.get("is_available") else "Currently unavailable"
+            lines.append(
+                f"- **{p['product_name']}** — ₹{p.get('effective_price')} | Rating: {p.get('rating_average') or 'N/A'} | {avail}"
+            )
+        return "\n".join(lines)
+
+    if intent == "general_clarification":
+        return (
+            "I can help you search products, inspect specs, analyze customer reviews, compare items, "
+            "give personalized suggestions, or answer return and delivery policy questions."
+        )
+
+    return "No matching active in-stock products or records were found in the catalog for your request."
+
+
+def response_generation_node(state: ShoppingAgentState) -> Dict[str, Any]:
+    validated = state.get("validated_data") or {}
+    rag = validated.get("rag_response")
+
+    # Preserve authoritative Phase 2 RAG answer verbatim when RAG succeeded
+    if state.get("intent") == "policy_and_orders_rag" and isinstance(rag, dict) and rag.get("ok") and rag.get("answer"):
+        return {
+            "answer": str(rag["answer"]).strip(),
+            "status": state.get("status", "ok"),
+            "error": state.get("error"),
+        }
+
+    # Build compact, sanitized JSON payload for ChatGroq grounded synthesis
+    compact_context = {
+        "intent": state.get("intent"),
+        "validation_warnings": state.get("validation_warnings") or [],
+        "validated_data": validated,
+    }
+
+    try:
+        llm = get_shopping_agent_llm(temperature=0.2, max_tokens=1500)
+        prompt_body = json.dumps(
+            {
+                "customer_question": state.get("message", ""),
+                "verified_tool_context": compact_context,
+            },
+            ensure_ascii=False,
+            default=str,
+        )
+        resp = llm.invoke(
+            [
+                SystemMessage(content=RESPONSE_GENERATION_PROMPT),
+                HumanMessage(content=prompt_body),
+            ]
+        )
+        answer_text = getattr(resp, "content", "")
+        if isinstance(answer_text, list):
+            answer_text = " ".join(str(part) for part in answer_text)
+        clean_answer = str(answer_text).strip()
+        if clean_answer:
+            return {
+                "answer": clean_answer,
+                "status": state.get("status", "ok"),
+                "error": state.get("error"),
+            }
+    except Exception as exc:
+        logger.warning("Response generation LLM call fell back to grounded template (%s).", type(exc).__name__)
+        return {
+            "answer": _build_grounded_fallback_answer(state),
+            "status": "degraded",
+            "error": state.get("error") or f"LLM synthesis degraded ({type(exc).__name__}); returned verified catalog summary.",
+        }
+
+    return {
+        "answer": _build_grounded_fallback_answer(state),
+        "status": state.get("status", "ok"),
+        "error": state.get("error"),
+    }

@@ -57,6 +57,7 @@ export function App() {
   const [cart, setCart] = useState<CartItem[]>([]);
   const [isCartOpen, setIsCartOpen] = useState<boolean>(false);
   const [isAIOpen, setIsAIOpen] = useState<boolean>(false);
+  const [isShoppingAgentOpen, setIsShoppingAgentOpen] = useState<boolean>(false);
   const [pendingAIPrompt, setPendingAIPrompt] = useState<string | null>(null);
   
   // Auth state
@@ -201,6 +202,7 @@ export function App() {
     setCart([]);
     setPendingCartProduct(null);
     setIsAIOpen(false);
+    setIsShoppingAgentOpen(false);
   };
 
   const handleOpenBecomeSeller = () => {
@@ -414,10 +416,19 @@ export function App() {
                     setCart={setCart}
                     isCartOpen={isCartOpen}
                     setIsCartOpen={setIsCartOpen}
-                    setIsAIOpen={setIsAIOpen}
+                    setIsAIOpen={(open) => {
+                      setIsAIOpen(open);
+                      if (open) setIsShoppingAgentOpen(false);
+                    }}
                     onOpenAIWithPrompt={(prompt) => {
+                      setIsShoppingAgentOpen(false);
                       setPendingAIPrompt(prompt);
                       setIsAIOpen(true);
+                    }}
+                    isShoppingAgentOpen={isShoppingAgentOpen}
+                    setIsShoppingAgentOpen={(open) => {
+                      setIsShoppingAgentOpen(open);
+                      if (open) setIsAIOpen(false);
                     }}
                     currentUser={currentUser}
                     onOpenAuth={() => setIsAuthOpen(true)}
@@ -523,11 +534,18 @@ export function App() {
       {/* AI ASSISTANT WIDGET (Role-Based Hybrid RAG for Guest & All Verified Roles) */}
       <AIChatbotWidget
         isOpen={isAIOpen}
-        onToggle={() => setIsAIOpen((prev) => !prev)}
+        onToggle={() => {
+          setIsAIOpen((prev) => {
+            const next = !prev;
+            if (next) setIsShoppingAgentOpen(false);
+            return next;
+          });
+        }}
         currentUser={currentUser}
         onOpenAuth={() => setIsAuthOpen(true)}
         pendingPrompt={pendingAIPrompt}
         onClearPendingPrompt={() => setPendingAIPrompt(null)}
+        launcherPositionClass={currentView === 'CUSTOMER' ? 'bottom-24 right-6' : 'bottom-6 right-6'}
       />
     </div>
   );

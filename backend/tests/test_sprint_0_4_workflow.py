@@ -6,8 +6,8 @@ from dotenv import load_dotenv
 # Setup paths and environment variables
 backend_dir = Path(__file__).resolve().parent.parent
 root_dir = backend_dir.parent
-load_dotenv(root_dir / ".env", override=True)
-load_dotenv(backend_dir / ".env", override=True)
+load_dotenv(root_dir / ".env", override=False)
+load_dotenv(backend_dir / ".env", override=False)
 
 sys.path.insert(0, str(backend_dir))
 

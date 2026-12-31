@@ -52,12 +52,17 @@ def test_production_db_allowed_in_production():
     # Should not raise exception
     s.validate_database_target("mysql-project.aivencloud.com", is_test=False)
 
-def test_secret_key_required_in_production():
+def test_secret_key_required_in_production(monkeypatch):
     """Verify that production mode raises ValueError if SECRET_KEY is missing or too short."""
-    # Test empty secret
+    monkeypatch.delenv("SECRET_KEY", raising=False)
     with pytest.raises(ValueError) as exc_info:
         _resolve_secret_key("production")
     assert "CRITICAL SECURITY CONFIGURATION ERROR" in str(exc_info.value)
+
+    monkeypatch.setenv("SECRET_KEY", "short_key")
+    with pytest.raises(ValueError) as exc_info_short:
+        _resolve_secret_key("production")
+    assert "CRITICAL SECURITY CONFIGURATION ERROR" in str(exc_info_short.value)
 
 def test_insecure_default_secret_rejected_in_production():
     """Verify that previously hardcoded or default secrets are strictly rejected in production."""

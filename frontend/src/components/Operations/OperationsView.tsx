@@ -34,7 +34,8 @@ import {
   RotateCcw,
   XCircle,
   CheckCircle2,
-  Compass
+  Compass,
+  Eye
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -51,6 +52,7 @@ import {
 
 import { ReadyForPickupQueue } from './ReadyForPickupQueue';
 import { CourierPartnersList } from './CourierPartnersList';
+import { ShipmentDetailDrawer } from './ShipmentDetailDrawer';
 
 const PIE_COLORS = ['#10B981', '#3B82F6', '#F59E0B', '#EF4444', '#8B5CF6'];
 
@@ -84,6 +86,7 @@ export function OperationsView({ activeSubTab }: OperationsViewProps = {}) {
   const [lowStockOnly, setLowStockOnly] = useState(false);
   const [inventoryPage, setInventoryPage] = useState(1);
   const inventoryPerPage = 20;
+  const [selectedShipmentId, setSelectedShipmentId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!activeSubTab) return;
@@ -212,6 +215,21 @@ export function OperationsView({ activeSubTab }: OperationsViewProps = {}) {
             </span>
           )}
         </div>
+      )
+    },
+    {
+      key: 'actions',
+      header: 'Track & Events',
+      align: 'right',
+      render: (s) => (
+        <button
+          type="button"
+          onClick={() => setSelectedShipmentId(s.shipment_id)}
+          className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-[11px] font-semibold transition cursor-pointer"
+        >
+          <Eye className="w-3 h-3 text-amber-400" />
+          <span>Manage</span>
+        </button>
       )
     }
   ];
@@ -531,7 +549,12 @@ export function OperationsView({ activeSubTab }: OperationsViewProps = {}) {
                 className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700"
               >
                 <option value="all">All Transit Statuses</option>
-                <option value="Delivered">Delivered</option>
+                <option value="READY_FOR_PICKUP">Ready for Pickup</option>
+                <option value="PICKED_UP">Picked Up</option>
+                <option value="IN_TRANSIT">In Transit</option>
+                <option value="OUT_FOR_DELIVERY">Out for Delivery</option>
+                <option value="DELIVERED">Delivered</option>
+                <option value="Delivered">Delivered (Legacy)</option>
                 <option value="Delivered then Returned">Delivered then Returned</option>
                 <option value="Cancelled in Transit">Cancelled in Transit</option>
                 <option value="Order Placed">Order Placed</option>
@@ -726,6 +749,21 @@ export function OperationsView({ activeSubTab }: OperationsViewProps = {}) {
                 key: 'delivery_status',
                 header: 'Status',
                 render: (s) => <StatusBadge status={s.delivery_status || 'Delayed'} size="sm" />
+              },
+              {
+                key: 'actions',
+                header: 'Inspect',
+                align: 'right',
+                render: (s) => (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedShipmentId(s.shipment_id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-[11px] font-semibold transition cursor-pointer"
+                  >
+                    <Eye className="w-3 h-3 text-amber-400" />
+                    <span>Manage</span>
+                  </button>
+                )
               }
             ]}
             data={delayedShipmentsList}
@@ -776,6 +814,14 @@ export function OperationsView({ activeSubTab }: OperationsViewProps = {}) {
           />
         </div>
       )}
+      <ShipmentDetailDrawer
+        shipmentId={selectedShipmentId}
+        onClose={() => setSelectedShipmentId(null)}
+        onUpdated={() => {
+          loadOverviewData();
+          loadShipments();
+        }}
+      />
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import type { Category, Product, CartItem, User, CustomerAddress, CheckoutSummary } from '../../types';
+import type { Category, Product, CartItem, User, CustomerAddress, CheckoutSummary, ShoppingAgentUIContext } from '../../types';
 import {
   fetchCategories,
   fetchProducts,
@@ -40,6 +40,7 @@ import {
   LogIn
 } from 'lucide-react';
 import { CustomerAccountView } from './CustomerAccountView';
+import { ShoppingAgentWidget } from '../Chatbot/ShoppingAgentWidget';
 
 interface CustomerViewProps {
   searchTerm: string;
@@ -49,6 +50,8 @@ interface CustomerViewProps {
   setIsCartOpen: (open: boolean) => void;
   setIsAIOpen: (open: boolean) => void;
   onOpenAIWithPrompt?: (prompt: string) => void;
+  isShoppingAgentOpen?: boolean;
+  setIsShoppingAgentOpen?: (open: boolean) => void;
   currentUser?: User | null;
   onOpenAuth?: () => void;
   sidebarSubTab?: string;
@@ -62,10 +65,24 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
   setIsCartOpen,
   setIsAIOpen,
   onOpenAIWithPrompt,
+  isShoppingAgentOpen,
+  setIsShoppingAgentOpen,
   currentUser,
   onOpenAuth,
   sidebarSubTab
 }) => {
+  const [localShoppingAgentOpen, setLocalShoppingAgentOpen] = useState<boolean>(false);
+  const [pendingShoppingPrompt, setPendingShoppingPrompt] = useState<string | null>(null);
+  const [agentProductContext, setAgentProductContext] = useState<ShoppingAgentUIContext | null>(null);
+  const shoppingAgentOpen = isShoppingAgentOpen ?? localShoppingAgentOpen;
+  const updateShoppingAgentOpen = (open: boolean) => {
+    if (setIsShoppingAgentOpen) {
+      setIsShoppingAgentOpen(open);
+    } else {
+      setLocalShoppingAgentOpen(open);
+    }
+    if (open) setIsAIOpen(false);
+  };
   const PAGE_SIZE = 24;
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -298,6 +315,10 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
       setModalQuantity(1);
       const full = await fetchProductDetails(id);
       setSelectedProduct(full);
+      setAgentProductContext({
+        current_product_id: full.product_id || full.id,
+        product_name: full.name || full.product_name,
+      });
     } catch (err) {
       console.error(err);
     }
@@ -475,7 +496,18 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
                   </button>
 
                   <button
-                    onClick={() => setIsAIOpen(true)}
+                    onClick={() => updateShoppingAgentOpen(true)}
+                    className="px-5 py-2.5 bg-white text-[#14213D] hover:bg-[#DCEAF0] rounded-xl text-xs font-bold transition shadow-md flex items-center space-x-2 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-[#FCA311]" />
+                    <span>Ask Shopping Agent</span>
+                  </button>
+
+                  <button
+                    onClick={() => {
+                      updateShoppingAgentOpen(false);
+                      setIsAIOpen(true);
+                    }}
                     className="px-5 py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-semibold border border-white/20 transition flex items-center space-x-2 cursor-pointer"
                   >
                     <Sparkles className="w-3.5 h-3.5 text-[#FCA311]" />
@@ -832,7 +864,10 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
               : NEUTRAL_PRODUCT_PLACEHOLDER;
 
             return (
-              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
+              <div
+                data-testid="product-detail-modal"
+                className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in"
+              >
                 <div className="bg-white border border-[#DCEAF0] rounded-3xl max-w-2xl w-full max-h-[92vh] overflow-y-auto p-6 sm:p-8 space-y-6 relative shadow-2xl">
                   
                   {/* Close Modal Button */}
@@ -964,6 +999,24 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
                         >
                           <ShoppingCart className="w-4 h-4 text-[#FCA311]" />
                           <span>Add {modalQuantity} Item(s) to Cart • ₹{(modalCurrentPrice * modalQuantity).toLocaleString('en-IN')}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const prodName = selectedProduct.name || selectedProduct.product_name;
+                            setAgentProductContext({
+                              current_product_id: selectedProduct.product_id || selectedProduct.id,
+                              product_name: prodName,
+                            });
+                            setSelectedProduct(null);
+                            setPendingShoppingPrompt(`What do customers say about ${prodName}?`);
+                            updateShoppingAgentOpen(true);
+                          }}
+                          className="w-full py-2.5 bg-[#FAF9F6] hover:bg-[#DCEAF0]/50 text-[#14213D] border border-[#DCEAF0] rounded-xl text-xs font-semibold transition flex items-center justify-center space-x-1.5 cursor-pointer"
+                        >
+                          <Sparkles className="w-3.5 h-3.5 text-[#FCA311]" />
+                          <span>Ask Shopping Agent about this product</span>
                         </button>
                       </div>
 
@@ -1544,6 +1597,25 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
           )}
         </>
       )}
+
+      {/* AI SHOPPING AGENT (Customer Pages Only — Read-Only V1) */}
+      <ShoppingAgentWidget
+        isOpen={shoppingAgentOpen}
+        onToggle={() => updateShoppingAgentOpen(!shoppingAgentOpen)}
+        currentUser={currentUser ?? null}
+        onOpenAuth={() => onOpenAuth?.()}
+        onInspectProduct={(pid) => handleOpenProduct(pid)}
+        uiContext={
+          selectedProduct
+            ? {
+                current_product_id: selectedProduct.product_id || selectedProduct.id,
+                product_name: selectedProduct.name || selectedProduct.product_name,
+              }
+            : agentProductContext
+        }
+        pendingPrompt={pendingShoppingPrompt}
+        onClearPendingPrompt={() => setPendingShoppingPrompt(null)}
+      />
 
     </div>
   );

@@ -45,6 +45,7 @@ interface AIChatbotWidgetProps {
   onOpenAuth: () => void;
   pendingPrompt?: string | null;
   onClearPendingPrompt?: () => void;
+  launcherPositionClass?: string;
 }
 
 type VerifiedChatRole = 'guest' | 'customer' | 'seller' | 'support' | 'operations' | 'admin';
@@ -192,6 +193,7 @@ export function AIChatbotWidget({
   onOpenAuth,
   pendingPrompt,
   onClearPendingPrompt,
+  launcherPositionClass = 'bottom-6 right-6',
 }: AIChatbotWidgetProps) {
   const verifiedRole = resolveVerifiedRole(currentUser);
   const roleConfig = ROLE_CONFIGS[verifiedRole];
@@ -422,7 +424,7 @@ export function AIChatbotWidget({
     return (
       <button
         onClick={onToggle}
-        className="fixed bottom-6 right-6 z-40 flex items-center space-x-2.5 px-4 py-3 bg-[#14213D] hover:bg-[#0B132B] text-white rounded-full shadow-2xl border border-[#FCA311]/40 transition-all transform hover:scale-105 active:scale-95 cursor-pointer group"
+        className={`fixed ${launcherPositionClass} z-40 flex items-center space-x-2.5 px-4 py-3 bg-[#14213D] hover:bg-[#0B132B] text-white rounded-full shadow-2xl border border-[#FCA311]/40 transition-all transform hover:scale-105 active:scale-95 cursor-pointer group`}
         title="Open MerchAI Hybrid RAG Assistant"
         aria-label="Open AI Assistant"
       >

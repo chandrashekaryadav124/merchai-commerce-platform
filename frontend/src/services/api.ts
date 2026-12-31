@@ -11,6 +11,8 @@ import type {
   ChatConversationResponse,
   ChatConversationSummary,
   Phase2HealthStatus,
+  ShoppingAgentChatRequest,
+  ShoppingAgentChatResponse,
   SalesTrendPoint,
   OrderStatusDistributionItem,
   CategoryPerformanceItem,
@@ -966,6 +968,67 @@ export async function fetchPhase2RagHealth(): Promise<Phase2HealthStatus> {
     throw await parseAIError(res, 'Failed to fetch AI service health.');
   }
   return res.json();
+}
+
+export async function sendShoppingAgentMessage(
+  request: ShoppingAgentChatRequest
+): Promise<ShoppingAgentChatResponse> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45000);
+
+  try {
+    const isFresh = Boolean(request.new_conversation);
+    const cleanSessionId = !isFresh && request.session_id ? request.session_id.trim() : null;
+    const rawRagSessionId = !isFresh && request.rag_session_id ? request.rag_session_id.trim() : null;
+    // Never forward the Shopping Agent catalog session_id inside rag_session_id
+    const safeRagSessionId =
+      rawRagSessionId && rawRagSessionId !== cleanSessionId ? rawRagSessionId : null;
+
+    const permittedContext: Record<string, string> = {};
+    if (request.context?.current_product_id) {
+      permittedContext.current_product_id = String(request.context.current_product_id).trim();
+    }
+    if (request.context?.product_name) {
+      permittedContext.product_name = String(request.context.product_name).trim();
+    }
+
+    const payload: Record<string, any> = {
+      message: request.message.trim(),
+      session_id: cleanSessionId,
+      rag_session_id: safeRagSessionId,
+      new_conversation: isFresh,
+    };
+    if (Object.keys(permittedContext).length > 0) {
+      payload.context = permittedContext;
+    }
+
+    const res = await fetch(`${API_BASE}/shopping-agent/chat`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      throw await parseAIError(res, 'Unable to reach AI Shopping Agent.');
+    }
+
+    return res.json();
+  } catch (err: any) {
+    if (err instanceof ApiRequestError) throw err;
+    if (err?.name === 'AbortError') {
+      throw new ApiRequestError(
+        'AI Shopping Agent request timed out. Please try again shortly.',
+        503
+      );
+    }
+    throw new ApiRequestError(
+      'AI Shopping Agent is temporarily unavailable. Please try again shortly.',
+      503
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function askSellerAdvisor(sellerId: string, question: string): Promise<AISellerAdvisorResponse> {

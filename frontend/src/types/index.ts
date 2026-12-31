@@ -665,6 +665,113 @@ export interface Phase2HealthStatus {
 }
 
 // =====================================================================
+// MILESTONE 4: AI SHOPPING AGENT (READ-ONLY V1) TYPES
+// =====================================================================
+
+export interface ShoppingProductCard {
+  product_id: string;
+  product_name: string;
+  category?: string | null;
+  subcategory?: string | null;
+  brand?: string | null;
+  price?: number | null;
+  selling_price?: number | null;
+  discount_price?: number | null;
+  effective_price?: number | null;
+  rating_average?: number | null;
+  rating_count?: number | null;
+  stock_quantity: number;
+  listing_status: string;
+  is_available: boolean;
+  seller_id?: string | null;
+  store_name?: string | null;
+  image_url?: string | null;
+  images?: string[];
+  description?: string | null;
+}
+
+export interface ShoppingComparisonRow {
+  product_id: string;
+  product_name: string;
+  brand?: string | null;
+  category?: string | null;
+  effective_price?: number | null;
+  base_price?: number | null;
+  rating_average?: number | null;
+  rating_count?: number | null;
+  stock_quantity?: number | null;
+  is_available?: boolean | null;
+  store_name?: string | null;
+  total_reviews_analyzed?: number;
+  positive_themes?: string[];
+  negative_themes?: string[];
+}
+
+export interface ShoppingComparisonData {
+  found: boolean;
+  comparison_table: ShoppingComparisonRow[];
+  highlights?: {
+    lowest_price_product?: string | null;
+    highest_rated_product?: string | null;
+    highest_stock_product?: string | null;
+  } | null;
+  reason?: string | null;
+}
+
+export interface ShoppingReviewAnalysisData {
+  found: boolean;
+  product_id?: string | null;
+  product_name?: string | null;
+  total_reviews?: number;
+  average_rating?: number | null;
+  positive_themes?: string[];
+  negative_themes?: string[];
+  reason?: string | null;
+}
+
+export interface ShoppingAgentUIContext {
+  current_product_id?: string;
+  product_name?: string;
+}
+
+export interface ShoppingAgentChatRequest {
+  message: string;
+  session_id?: string | null;
+  rag_session_id?: string | null;
+  new_conversation?: boolean;
+  context?: ShoppingAgentUIContext | null;
+}
+
+export interface ShoppingAgentChatResponse {
+  answer: string;
+  session_id: string;
+  rag_session_id?: string | null;
+  intent: string;
+  products: ShoppingProductCard[];
+  comparison?: ShoppingComparisonData | null;
+  review_analysis?: ShoppingReviewAnalysisData | null;
+  sources?: ChatSource[];
+  tools_used: string[];
+  status: string;
+  error?: string | null;
+}
+
+export interface ShoppingAgentMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp?: string;
+  intent?: string;
+  products?: ShoppingProductCard[];
+  comparison?: ShoppingComparisonData | null;
+  review_analysis?: ShoppingReviewAnalysisData | null;
+  sources?: ChatSource[];
+  tools_used?: string[];
+  status?: string;
+  error?: string | null;
+}
+
+// =====================================================================
 // SPRINT 0.3: SELLER PRODUCT CRUD, IMAGES & INVENTORY MANAGEMENT
 // =====================================================================
 

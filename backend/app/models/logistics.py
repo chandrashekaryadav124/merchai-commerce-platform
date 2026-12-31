@@ -1,17 +1,30 @@
-from sqlalchemy import Column, String, Text, Float, BigInteger, DateTime, func
+from sqlalchemy import Column, String, Text, Float, BigInteger, DateTime, Integer, ForeignKey, func
+from sqlalchemy.dialects.mysql import BIGINT as MYSQL_BIGINT
 from app.db.session import Base
+
+UNSIGNED_BIGINT = BigInteger().with_variant(MYSQL_BIGINT(unsigned=True), "mysql").with_variant(Integer, "sqlite")
 
 class Shipment(Base):
     __tablename__ = "shipments"
 
-    shipment_id = Column(String(255), primary_key=True)
+    shipment_id = Column(String(100), primary_key=True)
     order_id = Column(String(255), nullable=True, index=True)
-    seller_order_id = Column(BigInteger, nullable=True, index=True)
+    seller_order_id = Column(
+        UNSIGNED_BIGINT,
+        ForeignKey("seller_orders.seller_order_id", ondelete="SET NULL", onupdate="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     seller_id = Column(String(64), nullable=True, index=True)
     warehouse_city = Column(Text, nullable=True)
     delivery_city = Column(Text, nullable=True)
     shipping_method = Column(Text, nullable=True)
-    courier_partner_id = Column(String(64), nullable=True)
+    courier_partner_id = Column(
+        String(64),
+        ForeignKey("courier_partners.courier_id", ondelete="RESTRICT", onupdate="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     courier_name = Column(String(100), nullable=True)
     tracking_number = Column(String(100), nullable=True, index=True)
     recipient_name = Column(String(150), nullable=True)
@@ -42,7 +55,12 @@ class ShipmentTrackingEvent(Base):
     __tablename__ = "shipment_tracking_events"
 
     event_id = Column(String(64), primary_key=True)
-    shipment_id = Column(String(100), nullable=False, index=True)
+    shipment_id = Column(
+        String(100),
+        ForeignKey("shipments.shipment_id", ondelete="RESTRICT", onupdate="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     status = Column(String(50), nullable=False)
     location = Column(String(100), nullable=True)
     notes = Column(Text, nullable=True)

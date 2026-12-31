@@ -1,5 +1,9 @@
-from sqlalchemy import Column, String, Text, Float, BigInteger, DateTime, Numeric, Integer, func
+from sqlalchemy import Column, String, Text, Float, BigInteger, DateTime, Numeric, Integer, ForeignKey, func
+from sqlalchemy.dialects.mysql import BIGINT as MYSQL_BIGINT
 from app.db.session import Base
+
+# Match live MySQL/TiDB BIGINT UNSIGNED while preserving SQLite INTEGER AUTOINCREMENT in tests
+UNSIGNED_BIGINT = BigInteger().with_variant(MYSQL_BIGINT(unsigned=True), "mysql").with_variant(Integer, "sqlite")
 
 class Order(Base):
     __tablename__ = "orders"
@@ -42,7 +46,7 @@ class OrderItem(Base):
 class SellerOrder(Base):
     __tablename__ = "seller_orders"
 
-    seller_order_id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    seller_order_id = Column(UNSIGNED_BIGINT, primary_key=True, autoincrement=True)
     order_id = Column(String(255), nullable=False, index=True)
     seller_id = Column(String(64), nullable=False, index=True)
     status = Column(String(50), default="PLACED")
@@ -53,8 +57,13 @@ class SellerOrder(Base):
 class SellerOrderItem(Base):
     __tablename__ = "seller_order_items"
 
-    seller_order_item_id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
-    seller_order_id = Column(BigInteger, nullable=False, index=True)
+    seller_order_item_id = Column(UNSIGNED_BIGINT, primary_key=True, autoincrement=True)
+    seller_order_id = Column(
+        UNSIGNED_BIGINT,
+        ForeignKey("seller_orders.seller_order_id", ondelete="RESTRICT", onupdate="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     order_item_id = Column(String(255), nullable=False)
     product_id = Column(String(255), nullable=False)
     quantity = Column(Integer, nullable=False)
@@ -65,7 +74,12 @@ class SellerOrderStatusHistory(Base):
     __tablename__ = "seller_order_status_history"
 
     history_id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
-    seller_order_id = Column(BigInteger, nullable=False, index=True)
+    seller_order_id = Column(
+        UNSIGNED_BIGINT,
+        ForeignKey("seller_orders.seller_order_id", ondelete="RESTRICT", onupdate="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     previous_status = Column(String(50), nullable=True)
     new_status = Column(String(50), nullable=False)
     changed_by = Column(String(64), nullable=True)

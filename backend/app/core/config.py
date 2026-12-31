@@ -36,6 +36,7 @@ KNOWN_INSECURE_KEYS = {
 PRODUCTION_HOST_PATTERNS = [
     "aivencloud.com",
     "aiven",
+    "tidbcloud.com",
 ]
 
 _cached_ephemeral_dev_secret: Optional[str] = None
@@ -139,6 +140,15 @@ class Settings(BaseModel):
         "http://127.0.0.1:8000"
     ).strip().rstrip("/")
     PHASE2_RAG_TIMEOUT_SECONDS: float = float(os.getenv("PHASE2_RAG_TIMEOUT_SECONDS", "30.0"))
+
+    # Phase 1 LangGraph AI Shopping Agent (Groq via ChatGroq)
+    GROQ_API_KEY: str = Field(default_factory=lambda: os.getenv("GROQ_API_KEY", "").strip())
+    GROQ_MODEL: str = Field(
+        default_factory=lambda: os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b"
+    )
+    SHOPPING_AGENT_ENABLED: bool = Field(
+        default_factory=lambda: os.getenv("SHOPPING_AGENT_ENABLED", "false").strip().lower() in ("true", "1", "yes")
+    )
 
     @property
     def is_production(self) -> bool:

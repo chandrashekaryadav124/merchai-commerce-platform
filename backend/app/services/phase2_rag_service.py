@@ -1,5 +1,6 @@
 import logging
 import re
+import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 import httpx
@@ -10,6 +11,14 @@ from app.models.users import AppUser
 from app.schemas.ai import ChatConversationResponse
 
 logger = logging.getLogger(__name__)
+
+_ORIGINAL_HTTPX_CLIENT = httpx.Client
+_SHARED_CLIENT_LOCK = threading.Lock()
+_SHARED_PHASE2_CLIENT: Optional[httpx.Client] = None
+
+DEFAULT_PHASE2_CONNECT_TIMEOUT_SECONDS = 10.0
+DEFAULT_PHASE2_WRITE_TIMEOUT_SECONDS = 15.0
+DEFAULT_PHASE2_POOL_TIMEOUT_SECONDS = 10.0
 
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9\-_]{1,128}$")
 SELLER_ID_PATTERN = re.compile(r"^[A-Za-z0-9\-_]{1,64}$")
@@ -131,6 +140,30 @@ def _raise_for_upstream_status(resp: httpx.Response) -> None:
     )
 
 
+def build_phase2_timeout(read_timeout: Optional[float] = None) -> httpx.Timeout:
+    """
+    Constructs granular connect/read/write/pool timeouts for Phase 2 HTTP calls.
+    Connect and pool fail fast while read accommodates Render cold starts + RAG generation.
+    """
+    effective_read = max(0.05, float(read_timeout if read_timeout is not None else settings.PHASE2_RAG_TIMEOUT_SECONDS))
+    return httpx.Timeout(
+        connect=min(DEFAULT_PHASE2_CONNECT_TIMEOUT_SECONDS, effective_read),
+        read=effective_read,
+        write=min(DEFAULT_PHASE2_WRITE_TIMEOUT_SECONDS, effective_read),
+        pool=min(DEFAULT_PHASE2_POOL_TIMEOUT_SECONDS, effective_read),
+    )
+
+
+def _get_shared_phase2_client() -> httpx.Client:
+    global _SHARED_PHASE2_CLIENT
+    with _SHARED_CLIENT_LOCK:
+        if _SHARED_PHASE2_CLIENT is None or _SHARED_PHASE2_CLIENT.is_closed:
+            _SHARED_PHASE2_CLIENT = _ORIGINAL_HTTPX_CLIENT(
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+        return _SHARED_PHASE2_CLIENT
+
+
 def _request_phase2(
     method: str,
     path: str,
@@ -141,25 +174,63 @@ def _request_phase2(
 ) -> Any:
     base_url = _get_base_url()
     url = f"{base_url}{path}"
-    effective_timeout = timeout if timeout is not None else settings.PHASE2_RAG_TIMEOUT_SECONDS
+    timeout_cfg = build_phase2_timeout(timeout)
+    started = time.perf_counter()
 
+    # Do not retry non-idempotent POST /hybrid-chat requests automatically: a ReadTimeout
+    # can occur after Phase 2 already created a session or persisted user/assistant turns.
     try:
-        with httpx.Client(timeout=effective_timeout) as client:
+        if httpx.Client is _ORIGINAL_HTTPX_CLIENT:
+            client = _get_shared_phase2_client()
             resp = client.request(
                 method=method,
                 url=url,
                 headers=_build_headers(token),
                 json=json_body,
                 params=params,
+                timeout=timeout_cfg,
             )
-    except httpx.TimeoutException:
-        logger.warning("Phase 2 RAG request timed out for path %s", path)
+        else:
+            with httpx.Client(timeout=timeout_cfg) as client:
+                resp = client.request(
+                    method=method,
+                    url=url,
+                    headers=_build_headers(token),
+                    json=json_body,
+                    params=params,
+                )
+    except httpx.TimeoutException as exc:
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        timeout_kind = type(exc).__name__
+        logger.warning(
+            "Phase 2 RAG %s for method=%s path=%s elapsed_ms=%s "
+            "(connect=%ss read=%ss write=%ss pool=%ss)",
+            timeout_kind,
+            method,
+            path,
+            elapsed_ms,
+            timeout_cfg.connect,
+            timeout_cfg.read,
+            timeout_cfg.write,
+            timeout_cfg.pool,
+        )
+        if isinstance(exc, httpx.ConnectTimeout):
+            detail = "AI service connection timed out. Please try again shortly."
+        else:
+            detail = "AI service request timed out. Please try again shortly."
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="AI service request timed out. Please try again shortly.",
+            detail=detail,
         )
     except httpx.RequestError as exc:
-        logger.warning("Phase 2 RAG connection failed for path %s: %s", path, type(exc).__name__)
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        logger.warning(
+            "Phase 2 RAG connection failed for method=%s path=%s elapsed_ms=%s error=%s",
+            method,
+            path,
+            elapsed_ms,
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="AI service is temporarily unavailable. Please try again shortly.",

@@ -331,6 +331,7 @@ def tool_execution_node(state: ShoppingAgentState, config: RunnableConfig) -> Di
                     current_user=runtime.current_user,
                     token=runtime.token,
                     session_id=state.get("rag_session_id"),
+                    db=runtime.db,
                 )
                 tools_used.append(tool_name)
 
@@ -431,11 +432,17 @@ def result_validation_node(state: ShoppingAgentState) -> Dict[str, Any]:
     if "query_policy_and_orders_rag_tool" in tool_results:
         rag = tool_results["query_policy_and_orders_rag_tool"]
         validated_data["rag_response"] = rag
+        sources_out = list(rag.get("sources") or [])
         if rag.get("ok"):
-            sources_out = list(rag.get("sources") or [])
             if rag.get("session_id"):
                 rag_session_id = str(rag["session_id"])
                 rag_session_verified = True
+            if (
+                _is_order_status_question(state.get("message", ""))
+                and rag.get("orders")
+                and not any(isinstance(s, dict) and s.get("type") == "structured_data" for s in sources_out)
+            ):
+                sources_out.append({"type": "structured_data", "source": "Authorized application database"})
         else:
             status_val = "degraded"
             error_val = str(rag.get("error") or "Policy & order RAG service is temporarily unavailable.")
@@ -456,6 +463,61 @@ def result_validation_node(state: ShoppingAgentState) -> Dict[str, Any]:
     }
 
 
+def _is_order_status_question(message: str) -> bool:
+    return bool(
+        re.search(r"\b(order|orders|track|tracking|shipment|delivery status)\b", (message or "").lower())
+    )
+
+
+def _format_local_orders_answer(orders: List[Dict[str, Any]]) -> str:
+    lines: List[str] = []
+    for order in orders:
+        oid = order.get("order_id") or "Unknown"
+        status_text = order.get("order_status") or "Unknown"
+        delivery_status = order.get("delivery_status")
+        if delivery_status and str(delivery_status).lower() != str(status_text).lower():
+            status_text = f"{status_text} (Delivery: {delivery_status})"
+        date_text = order.get("order_date") or "N/A"
+        shipping_text = order.get("shipping_method") or "Standard"
+        amount = order.get("final_amount")
+        amount_text = f"₹{amount:,.2f}" if isinstance(amount, (int, float)) else "N/A"
+        lines.append(
+            f"- **{oid}** | Date: {date_text} | Status: **{status_text}** | Shipping: {shipping_text} | Total: {amount_text}"
+        )
+    return "\n".join(lines)
+
+
+def _format_policy_and_orders_answer(message: str, rag: Dict[str, Any]) -> Optional[str]:
+    if not isinstance(rag, dict) or not rag:
+        return None
+
+    if rag.get("ok") and rag.get("answer"):
+        answer_text = str(rag["answer"]).strip()
+        local_orders = rag.get("orders") or []
+        sources = rag.get("sources") or []
+        has_phase2_sql = any(isinstance(s, dict) and s.get("type") == "structured_data" for s in sources)
+        mentions_local_order = any(
+            isinstance(o.get("order_id"), str) and o["order_id"] in answer_text
+            for o in local_orders
+        )
+        if _is_order_status_question(message) and local_orders and not has_phase2_sql and not mentions_local_order:
+            return f"{answer_text}\n\n### Your Recent Orders\n{_format_local_orders_answer(local_orders)}"
+        return answer_text
+
+    rag_error = str(
+        rag.get("error") or "Our policy and order assistant is temporarily unavailable. Please try again shortly."
+    )
+    parts: List[str] = []
+    if rag.get("orders_checked"):
+        local_orders = rag.get("orders") or []
+        if local_orders:
+            parts.append(f"### Your Recent Orders\n{_format_local_orders_answer(local_orders)}")
+        else:
+            parts.append("No orders were found for your customer account.")
+    parts.append(f"Return policy and FAQ retrieval is currently unavailable: {rag_error}")
+    return "\n\n".join(parts)
+
+
 def _build_grounded_fallback_answer(state: ShoppingAgentState) -> str:
     intent = state.get("intent", "general_clarification")
     validated = state.get("validated_data") or {}
@@ -463,9 +525,10 @@ def _build_grounded_fallback_answer(state: ShoppingAgentState) -> str:
 
     if intent == "policy_and_orders_rag":
         rag = validated.get("rag_response") or {}
-        if rag.get("ok") and rag.get("answer"):
-            return str(rag["answer"])
-        return rag.get("error") or "Our policy and order assistant is temporarily unavailable. Please try again shortly."
+        formatted = _format_policy_and_orders_answer(state.get("message", ""), rag)
+        if formatted:
+            return formatted
+        return "Our policy and order assistant is temporarily unavailable. Please try again shortly."
 
     if intent == "review_analysis":
         rev = validated.get("review_analysis") or {}
@@ -517,13 +580,16 @@ def response_generation_node(state: ShoppingAgentState) -> Dict[str, Any]:
     validated = state.get("validated_data") or {}
     rag = validated.get("rag_response")
 
-    # Preserve authoritative Phase 2 RAG answer verbatim when RAG succeeded
-    if state.get("intent") == "policy_and_orders_rag" and isinstance(rag, dict) and rag.get("ok") and rag.get("answer"):
-        return {
-            "answer": str(rag["answer"]).strip(),
-            "status": state.get("status", "ok"),
-            "error": state.get("error"),
-        }
+    # Handle policy/order RAG deterministically so verified Phase 2 answers or local orders
+    # are never overwritten or masked by a generic LLM apology on upstream outage.
+    if state.get("intent") == "policy_and_orders_rag" and isinstance(rag, dict):
+        deterministic_answer = _format_policy_and_orders_answer(state.get("message", ""), rag)
+        if deterministic_answer is not None:
+            return {
+                "answer": deterministic_answer,
+                "status": state.get("status", "ok"),
+                "error": state.get("error"),
+            }
 
     # Build compact, sanitized JSON payload for ChatGroq grounded synthesis
     compact_context = {

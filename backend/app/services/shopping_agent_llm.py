@@ -50,7 +50,7 @@ def get_shopping_agent_llm(
         "model": model_name,
         "api_key": (settings.GROQ_API_KEY or "").strip(),
         "temperature": temperature,
-        "timeout": settings.PHASE2_RAG_TIMEOUT_SECONDS,
+        "timeout": min(float(settings.PHASE2_RAG_TIMEOUT_SECONDS), 30.0),
         "max_retries": 2,
     }
     if max_tokens is not None:

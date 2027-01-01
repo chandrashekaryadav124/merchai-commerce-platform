@@ -620,3 +620,382 @@ def test_shopping_agent_returns_four_smartphones_under_20000_with_comma_price(mo
         app.dependency_overrides.clear()
         db.close()
         Base.metadata.drop_all(bind=eng)
+
+
+def test_policy_and_orders_rag_successful_retrieval_preserves_answer_and_sources(client, monkeypatch):
+    from langchain_groq import ChatGroq
+
+    monkeypatch.setattr(settings, "SHOPPING_AGENT_ENABLED", True)
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_mock_key")
+    monkeypatch.setattr(settings, "PHASE2_RAG_BASE_URL", "http://phase2-mock.local")
+
+    def fake_invoke(self, messages, **kwargs):
+        return SimpleNamespace(content=json.dumps({"intent": "policy_and_orders_rag"}))
+
+    monkeypatch.setattr(ChatGroq, "invoke", fake_invoke)
+
+    rag_uuid = "22222222-2222-4222-8222-222222222222"
+
+    class SuccessClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, method, url, headers=None, json=None, params=None):
+            return httpx.Response(
+                200,
+                json={
+                    "question": json["question"],
+                    "answer": "Your order ORD-C1 is Delivered. You may return eligible items within 10 days.",
+                    "role": "customer",
+                    "session_id": rag_uuid,
+                    "sources": [
+                        {"type": "structured_data", "source": "Authorized application database"},
+                        {"type": "document", "source": "return_policy.md", "page": 1},
+                    ],
+                    "found_context": True,
+                },
+            )
+
+    monkeypatch.setattr("app.services.phase2_rag_service.httpx.Client", SuccessClient)
+
+    res = client.post(
+        "/api/v1/shopping-agent/chat",
+        headers=_headers("USR_C1", "customer"),
+        json={"message": "What is my order status, and what is the return policy if I want to return it?"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ok"
+    assert body["intent"] == "policy_and_orders_rag"
+    assert body["rag_session_id"] == rag_uuid
+    assert body["answer"] == "Your order ORD-C1 is Delivered. You may return eligible items within 10 days."
+    assert len(body["sources"]) == 2
+    assert body["sources"][1]["source"] == "return_policy.md"
+
+
+def test_policy_and_orders_rag_no_orders_distinguishes_empty_orders_from_outage(client, monkeypatch):
+    from langchain_groq import ChatGroq
+
+    monkeypatch.setattr(settings, "SHOPPING_AGENT_ENABLED", True)
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_mock_key")
+    monkeypatch.setattr(settings, "PHASE2_RAG_BASE_URL", "http://phase2-mock.local")
+
+    def fake_invoke(self, messages, **kwargs):
+        return SimpleNamespace(content=json.dumps({"intent": "policy_and_orders_rag"}))
+
+    monkeypatch.setattr(ChatGroq, "invoke", fake_invoke)
+
+    # 1. Working Phase 2 for customer USR_C3 (0 orders) -> preserves Phase 2 policy answer
+    class NoOrdersOkClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, method, url, headers=None, json=None, params=None):
+            return httpx.Response(
+                200,
+                json={
+                    "question": json["question"],
+                    "answer": "You currently have no orders. Eligible items can be returned within 10 days of delivery.",
+                    "role": "customer",
+                    "session_id": "33333333-3333-4333-8333-333333333333",
+                    "sources": [{"type": "document", "source": "return_policy.md", "page": 1}],
+                    "found_context": True,
+                },
+            )
+
+    monkeypatch.setattr("app.services.phase2_rag_service.httpx.Client", NoOrdersOkClient)
+    res_ok = client.post(
+        "/api/v1/shopping-agent/chat",
+        headers=_headers("USR_C3", "customer"),
+        json={"message": "What is my order status, and what is the return policy if I want to return it?"},
+    )
+    assert res_ok.status_code == 200
+    assert res_ok.json()["status"] == "ok"
+    assert "within 10 days" in res_ok.json()["answer"]
+
+    # 2. Degraded Phase 2 (503) for USR_C3 (0 orders) -> explicitly distinguishes 0 orders vs policy outage
+    class NoOrdersDownClient(NoOrdersOkClient):
+        def request(self, method, url, headers=None, json=None, params=None):
+            return httpx.Response(503, json={"detail": "Service unavailable"})
+
+    monkeypatch.setattr("app.services.phase2_rag_service.httpx.Client", NoOrdersDownClient)
+    res_down = client.post(
+        "/api/v1/shopping-agent/chat",
+        headers=_headers("USR_C3", "customer"),
+        json={"message": "What is my order status, and what is the return policy if I want to return it?"},
+    )
+    assert res_down.status_code == 200
+    down_body = res_down.json()
+    assert down_body["status"] == "degraded"
+    assert "no orders were found" in down_body["answer"].lower()
+    assert "temporarily unavailable" in down_body["answer"].lower()
+
+
+@pytest.mark.parametrize(
+    "failure_mode,expected_error_snippet",
+    [
+        ("timeout", "timed out"),
+        ("503", "temporarily unavailable"),
+    ],
+)
+def test_policy_and_orders_rag_timeout_and_503_keep_local_orders_and_prevent_llm_masking(
+    client, monkeypatch, failure_mode, expected_error_snippet
+):
+    from langchain_groq import ChatGroq
+
+    monkeypatch.setattr(settings, "SHOPPING_AGENT_ENABLED", True)
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_mock_key")
+    monkeypatch.setattr(settings, "PHASE2_RAG_BASE_URL", "http://phase2-mock.local")
+
+    invoke_calls = {"n": 0}
+
+    def fake_invoke(self, messages, **kwargs):
+        invoke_calls["n"] += 1
+        if invoke_calls["n"] == 1:
+            return SimpleNamespace(content=json.dumps({"intent": "policy_and_orders_rag"}))
+        # Must never reach response LLM to mask Phase 2 errors
+        return SimpleNamespace(
+            content="I’m sorry, but I couldn’t retrieve any order status or return-policy information for you at this time."
+        )
+
+    monkeypatch.setattr(ChatGroq, "invoke", fake_invoke)
+
+    class FailingPhase2Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, method, url, headers=None, json=None, params=None):
+            if failure_mode == "timeout":
+                raise httpx.ReadTimeout("Phase 2 timed out")
+            return httpx.Response(503, json={"detail": "AI service unavailable"})
+
+    monkeypatch.setattr("app.services.phase2_rag_service.httpx.Client", FailingPhase2Client)
+
+    res = client.post(
+        "/api/v1/shopping-agent/chat",
+        headers=_headers("USR_C1", "customer"),
+        json={"message": "What is my order status, and what is the return policy if I want to return it?"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert invoke_calls["n"] == 1  # Response generation LLM was NOT called to mask error
+    assert body["status"] == "degraded"
+    assert expected_error_snippet in (body["error"] or "").lower()
+    assert "ORD-C1" in body["answer"]
+    assert "Delivered" in body["answer"]
+    assert "ORD-C2" not in body["answer"]  # Strict customer ownership isolation
+    assert expected_error_snippet in body["answer"].lower()
+    assert "couldn’t retrieve" not in body["answer"].lower()
+    assert any(s.get("type") == "structured_data" for s in body["sources"])
+
+
+@pytest.mark.parametrize("upstream_status", [401, 403])
+def test_policy_and_orders_rag_propagates_401_and_403_without_order_leakage(
+    client, monkeypatch, upstream_status
+):
+    from langchain_groq import ChatGroq
+
+    monkeypatch.setattr(settings, "SHOPPING_AGENT_ENABLED", True)
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_mock_key")
+    monkeypatch.setattr(settings, "PHASE2_RAG_BASE_URL", "http://phase2-mock.local")
+
+    def fake_invoke(self, messages, **kwargs):
+        return SimpleNamespace(content=json.dumps({"intent": "policy_and_orders_rag"}))
+
+    monkeypatch.setattr(ChatGroq, "invoke", fake_invoke)
+
+    class AuthErrorClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, method, url, headers=None, json=None, params=None):
+            return httpx.Response(upstream_status, json={"detail": "Auth error"})
+
+    monkeypatch.setattr("app.services.phase2_rag_service.httpx.Client", AuthErrorClient)
+
+    res = client.post(
+        "/api/v1/shopping-agent/chat",
+        headers=_headers("USR_C1", "customer"),
+        json={"message": "What is my order status, and what is the return policy if I want to return it?"},
+    )
+    assert res.status_code == upstream_status
+    assert "ORD-C1" not in res.text
+
+
+def test_phase2_timeout_config_and_slow_response_near_limit(client, monkeypatch):
+    import importlib
+    import time
+    from langchain_groq import ChatGroq
+    from app.core import config as app_config
+    from app.services.phase2_rag_service import build_phase2_timeout
+
+    # When PHASE2_RAG_TIMEOUT_SECONDS is unset, default read timeout covers ~42s Render cold start + RAG
+    orig_settings = app_config.settings
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.delenv("PHASE2_RAG_TIMEOUT_SECONDS", raising=False)
+            mp.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+            reloaded_cfg = importlib.reload(app_config)
+            assert reloaded_cfg.settings.PHASE2_RAG_TIMEOUT_SECONDS == 65.0
+    finally:
+        app_config.settings = orig_settings
+
+    configured_timeout = build_phase2_timeout(65.0)
+    assert isinstance(configured_timeout, httpx.Timeout)
+    assert configured_timeout.read == 65.0
+    assert configured_timeout.connect == 10.0
+    assert configured_timeout.write == 15.0
+    assert configured_timeout.pool == 10.0
+
+    # Lower custom timeout scales connect/write/pool safely
+    tight_timeout = build_phase2_timeout(5.0)
+    assert tight_timeout.connect == 5.0
+    assert tight_timeout.read == 5.0
+
+    monkeypatch.setattr(settings, "SHOPPING_AGENT_ENABLED", True)
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_mock_key")
+    monkeypatch.setattr(settings, "PHASE2_RAG_BASE_URL", "http://phase2-mock.local")
+    monkeypatch.setattr(settings, "PHASE2_RAG_TIMEOUT_SECONDS", 0.25)
+
+    def fake_invoke(self, messages, **kwargs):
+        return SimpleNamespace(content=json.dumps({"intent": "policy_and_orders_rag"}))
+
+    monkeypatch.setattr(ChatGroq, "invoke", fake_invoke)
+
+    recorded = {"timeouts": [], "calls": 0}
+
+    class SlowButSucceedingClient:
+        def __init__(self, *args, **kwargs):
+            recorded["timeouts"].append(kwargs.get("timeout"))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, method, url, headers=None, json=None, params=None):
+            recorded["calls"] += 1
+            # Simulate a slow response arriving safely before the 0.25s limit
+            time.sleep(0.08)
+            return httpx.Response(
+                200,
+                json={
+                    "question": json["question"],
+                    "answer": "Your order ORD-C1 is Delivered. Returns accepted within 10 days.",
+                    "role": "customer",
+                    "session_id": "44444444-4444-4444-8444-444444444444",
+                    "sources": [
+                        {"type": "structured_data", "source": "Authorized application database"},
+                        {"type": "document", "source": "return_policy.md", "page": 1},
+                    ],
+                    "found_context": True,
+                },
+            )
+
+    monkeypatch.setattr("app.services.phase2_rag_service.httpx.Client", SlowButSucceedingClient)
+
+    res = client.post(
+        "/api/v1/shopping-agent/chat",
+        headers=_headers("USR_C1", "customer"),
+        json={"message": "What is my order status, and what is the return policy if I want to return it?"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ok"
+    assert recorded["calls"] == 1
+    assert isinstance(recorded["timeouts"][0], httpx.Timeout)
+    assert recorded["timeouts"][0].read == 0.25
+    assert "ORD-C1" in body["answer"]
+    assert "10 days" in body["answer"]
+
+
+@pytest.mark.parametrize(
+    "exc_factory,expected_log_kind,expected_detail_part",
+    [
+        (lambda: httpx.ReadTimeout("read timed out"), "ReadTimeout", "request timed out"),
+        (lambda: httpx.ConnectTimeout("connect timed out"), "ConnectTimeout", "connection timed out"),
+    ],
+)
+def test_phase2_read_and_connect_timeouts_do_not_retry_and_return_local_orders(
+    client, monkeypatch, caplog, exc_factory, expected_log_kind, expected_detail_part
+):
+    import logging
+    from langchain_groq import ChatGroq
+
+    monkeypatch.setattr(settings, "SHOPPING_AGENT_ENABLED", True)
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_mock_key")
+    monkeypatch.setattr(settings, "PHASE2_RAG_BASE_URL", "http://phase2-mock.local")
+
+    def fake_invoke(self, messages, **kwargs):
+        return SimpleNamespace(content=json.dumps({"intent": "policy_and_orders_rag"}))
+
+    monkeypatch.setattr(ChatGroq, "invoke", fake_invoke)
+
+    post_calls = {"n": 0}
+
+    class TimeoutClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, method, url, headers=None, json=None, params=None):
+            post_calls["n"] += 1
+            raise exc_factory()
+
+    monkeypatch.setattr("app.services.phase2_rag_service.httpx.Client", TimeoutClient)
+
+    hdrs = _headers("USR_C1", "customer")
+    raw_token = hdrs["Authorization"].replace("Bearer ", "")
+
+    with caplog.at_level(logging.WARNING):
+        res = client.post(
+            "/api/v1/shopping-agent/chat",
+            headers=hdrs,
+            json={"message": "What is my order status, and what is the return policy if I want to return it?"},
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    # Non-idempotent POST /hybrid-chat must NOT be retried automatically
+    assert post_calls["n"] == 1
+    assert body["status"] == "degraded"
+    assert expected_detail_part in (body["error"] or "").lower()
+    assert "ORD-C1" in body["answer"]
+    assert "Delivered" in body["answer"]
+    assert expected_detail_part in body["answer"].lower()
+    # Logs must record the specific timeout type without leaking JWT or customer IDs
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert expected_log_kind in log_text
+    assert "/api/v1/hybrid-chat" in log_text
+    assert raw_token not in log_text
+    assert "USR_C1" not in log_text

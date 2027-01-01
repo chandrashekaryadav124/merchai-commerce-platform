@@ -1,3 +1,4 @@
+import logging
 import re
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
@@ -7,12 +8,15 @@ from sqlalchemy.orm import Session
 
 from app.api.v1.endpoints.products import enrich_product_response
 from app.models.customer_account import CustomerProfile, CustomerReview, ReviewText
+from app.models.logistics import Shipment
 from app.models.orders import Order, OrderItem
 from app.models.products import Product, ProductImage, ProductKnowledge
 from app.models.sellers import Seller, SellerProduct
 from app.models.users import AppUser
 from app.services.customer_account_service import resolve_customer_ids
 from app.services.phase2_rag_service import send_role_based_chat
+
+logger = logging.getLogger(__name__)
 
 _SEARCH_STOP_WORDS = {
     "a", "an", "and", "are", "about", "all", "any", "based", "best", "between",
@@ -724,15 +728,81 @@ def get_customer_preferences_tool(
     }
 
 
+def _get_customer_recent_orders(
+    db: Optional[Session],
+    current_user: Optional[AppUser],
+    limit: int = 5,
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    """
+    Independently retrieves non-PII recent orders strictly owned by the
+    authenticated customer via resolve_customer_ids().
+    """
+    if (
+        db is None
+        or current_user is None
+        or (current_user.role or "").strip().lower() != "customer"
+    ):
+        return False, []
+
+    safe_limit = max(1, min(int(limit or 5), 10))
+    try:
+        customer_ids = resolve_customer_ids(db, current_user)
+        if not customer_ids:
+            return True, []
+
+        orders = (
+            db.query(Order)
+            .filter(Order.customer_id.in_(customer_ids))
+            .order_by(Order.order_date.is_(None), Order.order_date.desc(), Order.order_id.desc())
+            .limit(safe_limit)
+            .all()
+        )
+        if not orders:
+            return True, []
+
+        order_ids = [o.order_id for o in orders if o.order_id]
+        shipments = (
+            db.query(Shipment).filter(Shipment.order_id.in_(order_ids)).all()
+            if order_ids
+            else []
+        )
+        shipment_map: Dict[str, Shipment] = {}
+        for shp in shipments:
+            if shp.order_id and shp.order_id not in shipment_map:
+                shipment_map[shp.order_id] = shp
+
+        summaries: List[Dict[str, Any]] = []
+        for order in orders:
+            shp = shipment_map.get(order.order_id)
+            summaries.append(
+                {
+                    "order_id": order.order_id,
+                    "order_date": order.order_date,
+                    "order_status": order.order_status,
+                    "shipping_method": order.shipping_method,
+                    "final_amount": float(order.final_amount) if order.final_amount is not None else None,
+                    "delivery_status": shp.delivery_status if shp else None,
+                    "expected_delivery_date": shp.expected_delivery_date if shp else None,
+                    "actual_delivery_date": shp.actual_delivery_date if shp else None,
+                }
+            )
+        return True, summaries
+    except Exception as exc:
+        logger.warning("Customer local order lookup failed safely (%s).", type(exc).__name__)
+        return False, []
+
+
 def query_policy_and_orders_rag_tool(
     question: str,
     current_user: Optional[AppUser],
     token: Optional[str],
     session_id: Optional[str] = None,
+    db: Optional[Session] = None,
 ) -> Dict[str, Any]:
     """
-    Delegates policy, FAQ, and order-related questions strictly to Phase 2 Hybrid RAG
-    via the existing send_role_based_chat bridge with original JWT forwarding.
+    Delegates policy and FAQ retrieval to Phase 2 Hybrid RAG via send_role_based_chat
+    with JWT forwarding, while independently resolving customer-scoped order status
+    from the local database when db is supplied.
     """
     try:
         rag_resp = send_role_based_chat(
@@ -741,6 +811,10 @@ def query_policy_and_orders_rag_tool(
             token=token,
             session_id=session_id,
         )
+        orders_checked, local_orders = _get_customer_recent_orders(
+            db=db,
+            current_user=current_user,
+        )
         return {
             "ok": True,
             "answer": rag_resp.answer,
@@ -748,16 +822,32 @@ def query_policy_and_orders_rag_tool(
             "sources": rag_resp.sources,
             "found_context": rag_resp.found_context,
             "role": rag_resp.role,
+            "orders_checked": orders_checked,
+            "orders": local_orders,
         }
     except HTTPException as exc:
         # Preserve authentication/authorization errors; degrade gracefully on upstream outage
         if exc.status_code in (401, 403):
             raise
+        logger.warning(
+            "Phase 2 policy/order RAG call failed (status=%s).",
+            exc.status_code,
+        )
+        orders_checked, local_orders = _get_customer_recent_orders(
+            db=db,
+            current_user=current_user,
+        )
         return {
             "ok": False,
             "answer": "",
-            "sources": [],
-            "found_context": False,
+            "sources": (
+                [{"type": "structured_data", "source": "Authorized application database"}]
+                if local_orders
+                else []
+            ),
+            "found_context": bool(local_orders),
             "error": exc.detail,
             "status_code": exc.status_code,
+            "orders_checked": orders_checked,
+            "orders": local_orders,
         }

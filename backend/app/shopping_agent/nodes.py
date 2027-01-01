@@ -58,6 +58,23 @@ def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+_PRICE_NUMBER_PATTERN = r"\d+(?:,\d+)*(?:\.\d+)?"
+
+
+def _parse_numeric_amount(raw_value: Any) -> Optional[float]:
+    """Parse an int/float or formatted currency/number string into a float."""
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    if isinstance(raw_value, (int, float)):
+        return float(raw_value)
+    if isinstance(raw_value, str):
+        cleaned = raw_value.strip().lower()
+        match = re.fullmatch(rf"(?:rs\.?|inr|₹)?\s*({_PRICE_NUMBER_PATTERN})", cleaned)
+        if match:
+            return float(match.group(1).replace(",", ""))
+    return None
+
+
 def _heuristic_extract_intent(message: str, context: Dict[str, Any]) -> Dict[str, Any]:
     low = (message or "").lower()
 
@@ -86,12 +103,18 @@ def _heuristic_extract_intent(message: str, context: Dict[str, Any]) -> Dict[str
 
     max_price: Optional[float] = None
     min_price: Optional[float] = None
-    m_under = re.search(r"(?:under|below|less than|within|budget(?: of)?)\s*(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)", low)
+    m_under = re.search(
+        rf"(?:under|below|less than|within|budget(?: of)?)\s*(?:rs\.?|inr|₹)?\s*({_PRICE_NUMBER_PATTERN})",
+        low,
+    )
     if m_under:
-        max_price = float(m_under.group(1))
-    m_over = re.search(r"(?:above|over|more than|min(?:imum)?)\s*(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)", low)
+        max_price = _parse_numeric_amount(m_under.group(1))
+    m_over = re.search(
+        rf"(?:above|over|more than|min(?:imum)?)\s*(?:rs\.?|inr|₹)?\s*({_PRICE_NUMBER_PATTERN})",
+        low,
+    )
     if m_over:
-        min_price = float(m_over.group(1))
+        min_price = _parse_numeric_amount(m_over.group(1))
 
     min_rating: Optional[float] = None
     if any(phrase in low for phrase in ("good rating", "good ratings", "high rating", "highly rated", "top rated")):
@@ -166,9 +189,9 @@ def intent_detection_node(state: ShoppingAgentState, config: RunnableConfig) -> 
                 if isinstance(val, str) and val.strip():
                     extracted[key] = val.strip()
             for num_key in ("max_price", "min_price", "min_rating"):
-                val = parsed.get(num_key)
-                if isinstance(val, (int, float)) and extracted.get(num_key) is None:
-                    extracted[num_key] = float(val)
+                parsed_num = _parse_numeric_amount(parsed.get(num_key))
+                if parsed_num is not None and extracted.get(num_key) is None:
+                    extracted[num_key] = parsed_num
             for list_key in ("product_ids", "product_names"):
                 val = parsed.get(list_key)
                 if isinstance(val, list):

@@ -1,6 +1,7 @@
 import type {
   ChatSource,
   ShoppingAgentChatResponse,
+  ShoppingComparisonData,
   ShoppingProductCard,
 } from '../../types';
 
@@ -152,6 +153,27 @@ export function resolveProductCardDisplay(
     hasDiscount,
     inStock,
   };
+}
+
+/**
+ * Keeps displayed product cards aligned with the products actually present in a
+ * structured comparison result, while leaving non-comparison searches untouched.
+ */
+export function resolveDisplayProductsForMessage(
+  products: ShoppingProductCard[] = [],
+  comparison?: ShoppingComparisonData | null
+): ShoppingProductCard[] {
+  if (!products || products.length === 0) {
+    return [];
+  }
+  if (comparison?.found && Array.isArray(comparison.comparison_table) && comparison.comparison_table.length > 0) {
+    const byId = new Map(products.map((p) => [p.product_id, p]));
+    const aligned = comparison.comparison_table
+      .map((row) => byId.get(row.product_id))
+      .filter((item): item is ShoppingProductCard => Boolean(item));
+    return aligned;
+  }
+  return products;
 }
 
 export function formatShoppingSourceCitation(

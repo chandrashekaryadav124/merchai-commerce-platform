@@ -999,3 +999,265 @@ def test_phase2_read_and_connect_timeouts_do_not_retry_and_return_local_orders(
     assert "/api/v1/hybrid-chat" in log_text
     assert raw_token not in log_text
     assert "USR_C1" not in log_text
+
+
+def _seed_smartphone_comparison_catalog(db):
+    db.add_all([
+        AppUser(user_id="USR_CMP_CUST", full_name="Compare Cust", email="cmp@local.test", password_hash="h", role="customer", is_active=True),
+        AppUser(user_id="USR_CMP_SEL", full_name="Compare Seller", email="cmpsel@local.test", password_hash="h", role="seller", is_active=True),
+        Seller(seller_id="SEL-CMP", user_id="USR_CMP_SEL", store_name="Mobile Hub", store_type="Electronics", approval_status="approved"),
+    ])
+    phones = [
+        ("PROD-P1", "Alpha Pro Smartphone", "Alpha", 18999.0, 10, 4.9),
+        ("PROD-P2", "Beta Plus Smartphone", "Beta", 14500.0, 12, 4.6),
+        ("PROD-P3", "Gamma Lite Smartphone", "Gamma", 11999.0, 15, 4.3),
+        ("PROD-P4", "Delta Base Smartphone", "Delta", 9999.0, 20, 3.8),
+        ("PROD-P5", "Epsilon Flagship Smartphone", "Epsilon", 45999.0, 5, 4.8),
+        ("PROD-P6", "Zeta Ultra Smartphone", "Zeta", 59999.0, 4, 4.7),
+    ]
+    for pid, name, brand, price, stock, rating in phones:
+        db.add(Product(product_id=pid, product_name=name, category="Electronics", subcategory="Smartphones", brand=brand, description=f"{name}", price=price, rating_average=rating, rating_count=50, stock_quantity=stock))
+        db.add(SellerProduct(seller_id="SEL-CMP", product_id=pid, sku=f"SKU-{pid}", selling_price=price, stock_quantity=stock, listing_status="active"))
+    db.commit()
+
+
+def test_compare_top_3_under_20000_and_top_5_rating_ranking(monkeypatch):
+    from langchain_groq import ChatGroq
+
+    eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    Base.metadata.create_all(bind=eng)
+    db = SessionLocal()
+
+    try:
+        _seed_smartphone_comparison_catalog(db)
+
+        def override_get_db():
+            yield db
+
+        app.dependency_overrides[get_db] = override_get_db
+        monkeypatch.setattr(settings, "SHOPPING_AGENT_ENABLED", True)
+        monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_mock_key")
+
+        def fake_invoke(self, messages, **kwargs):
+            # Force fallback path on intent so heuristic count/price/rating extraction is exercised end-to-end
+            sys_msg = str(messages[0].content)
+            if "parameter extractor" in sys_msg.lower():
+                raise RuntimeError("Use heuristic extractor")
+            payload = json.loads(str(messages[-1].content))
+            comp_rows = payload["verified_tool_context"]["validated_data"]["comparison"]["comparison_table"]
+            names = [row["product_name"] for row in comp_rows]
+            return SimpleNamespace(content="Compared: " + ", ".join(names))
+
+        monkeypatch.setattr(ChatGroq, "invoke", fake_invoke)
+
+        with TestClient(app) as test_client:
+            # 1. Top 3 smartphones under ₹20,000 -> exact 3 items under 20k sorted by rating
+            res3 = test_client.post(
+                "/api/v1/shopping-agent/chat",
+                headers=_headers("USR_CMP_CUST", "customer"),
+                json={"message": "Compare top 3 smartphones under ₹20,000", "new_conversation": True},
+            )
+            assert res3.status_code == 200
+            b3 = res3.json()
+            assert b3["intent"] == "product_comparison"
+            assert "compare_products_tool" in b3["tools_used"]
+            card_ids_3 = [p["product_id"] for p in b3["products"]]
+            table_ids_3 = [r["product_id"] for r in b3["comparison"]["comparison_table"]]
+            assert card_ids_3 == ["PROD-P1", "PROD-P2", "PROD-P3"]
+            assert table_ids_3 == card_ids_3
+            assert all(p["effective_price"] <= 20000.0 for p in b3["products"])
+            assert "Alpha Pro Smartphone" in b3["answer"]
+            assert "Delta Base Smartphone" not in b3["answer"]
+
+            # 2. Top 5 smartphones (no price cap) -> exact 5 highest-rated smartphones
+            res5 = test_client.post(
+                "/api/v1/shopping-agent/chat",
+                headers=_headers("USR_CMP_CUST", "customer"),
+                json={"message": "Compare top 5 smartphones", "new_conversation": True},
+            )
+            assert res5.status_code == 200
+            b5 = res5.json()
+            card_ids_5 = [p["product_id"] for p in b5["products"]]
+            table_ids_5 = [r["product_id"] for r in b5["comparison"]["comparison_table"]]
+            assert card_ids_5 == ["PROD-P1", "PROD-P5", "PROD-P6", "PROD-P2", "PROD-P3"]
+            assert table_ids_5 == card_ids_5
+
+            # 3. Normal product search (non-comparison) still returns all 4 under ₹20,000 without comparison table
+            res_search = test_client.post(
+                "/api/v1/shopping-agent/chat",
+                headers=_headers("USR_CMP_CUST", "customer"),
+                json={"message": "Show me smartphones under ₹20,000", "new_conversation": True},
+            )
+            assert res_search.status_code == 200
+            bs = res_search.json()
+            assert bs["intent"] == "product_search"
+            assert bs["comparison"] is None
+            assert {p["product_id"] for p in bs["products"]} == {"PROD-P1", "PROD-P2", "PROD-P3", "PROD-P4"}
+    finally:
+        app.dependency_overrides.clear()
+        db.close()
+        Base.metadata.drop_all(bind=eng)
+
+
+def test_multiturn_compare_top_3_of_them_sorts_all_recent_products_before_limit(monkeypatch):
+    from langchain_groq import ChatGroq
+    from app.shopping_agent.session_store import _SESSIONS
+
+    eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    Base.metadata.create_all(bind=eng)
+    db = SessionLocal()
+
+    try:
+        db.add_all([
+            AppUser(user_id="USR_MT_CUST", full_name="MT Cust", email="mt@local.test", password_hash="h", role="customer", is_active=True),
+            AppUser(user_id="USR_MT_SEL", full_name="MT Seller", email="mtsel@local.test", password_hash="h", role="seller", is_active=True),
+            Seller(seller_id="SEL-MT", user_id="USR_MT_SEL", store_name="MT Store", store_type="Electronics", approval_status="approved"),
+        ])
+        phones = [
+            ("PROD-M1", "Phone One", "BrandA", 10000.0, 10, 4.0, 30),
+            ("PROD-M2", "Phone Two", "BrandB", 12000.0, 10, 4.3, 40),
+            ("PROD-M3", "Phone Three", "BrandC", 14000.0, 10, 4.1, 20),
+            ("PROD-M4", "Phone Four TopRated", "BrandD", 16000.0, 10, 4.9, 90),
+        ]
+        for pid, name, brand, price, stock, rating, rcount in phones:
+            db.add(Product(product_id=pid, product_name=name, category="Electronics", subcategory="Smartphones", brand=brand, description=name, price=price, rating_average=rating, rating_count=rcount, stock_quantity=stock))
+            db.add(SellerProduct(seller_id="SEL-MT", product_id=pid, sku=f"SKU-{pid}", selling_price=price, stock_quantity=stock, listing_status="active"))
+        db.commit()
+
+        def override_get_db():
+            yield db
+
+        app.dependency_overrides[get_db] = override_get_db
+        monkeypatch.setattr(settings, "SHOPPING_AGENT_ENABLED", True)
+        monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_mock_key")
+
+        def fake_invoke(self, messages, **kwargs):
+            sys_msg = str(messages[0].content)
+            if "parameter extractor" in sys_msg.lower():
+                msg_text = json.loads(str(messages[-1].content))["message"].lower()
+                if "compare" in msg_text:
+                    return SimpleNamespace(content=json.dumps({"intent": "product_comparison", "keywords": "smartphones"}))
+                return SimpleNamespace(content=json.dumps({"intent": "product_search", "keywords": "smartphones"}))
+            payload = json.loads(str(messages[-1].content))
+            comp = payload["verified_tool_context"]["validated_data"].get("comparison") or {}
+            names = [r["product_name"] for r in comp.get("comparison_table", [])]
+            return SimpleNamespace(content="Result: " + ", ".join(names))
+
+        monkeypatch.setattr(ChatGroq, "invoke", fake_invoke)
+
+        with TestClient(app) as test_client:
+            # Turn 1 establishes session with 4 recent products in an order where PROD-M4 is 4th
+            t1 = test_client.post(
+                "/api/v1/shopping-agent/chat",
+                headers=_headers("USR_MT_CUST", "customer"),
+                json={"message": "Show me smartphones", "new_conversation": True},
+            )
+            assert t1.status_code == 200
+            sid = t1.json()["session_id"]
+            _SESSIONS[sid].recent_product_ids = ["PROD-M1", "PROD-M2", "PROD-M3", "PROD-M4"]
+
+            # Turn 2: "Compare top 3 of them" -> must pass all 4 recent IDs so 4th item (4.9) wins top 3
+            t2 = test_client.post(
+                "/api/v1/shopping-agent/chat",
+                headers=_headers("USR_MT_CUST", "customer"),
+                json={"message": "Compare top 3 of them", "session_id": sid},
+            )
+            assert t2.status_code == 200
+            b2 = t2.json()
+            assert [p["product_id"] for p in b2["products"]] == ["PROD-M4", "PROD-M2", "PROD-M3"]
+            assert [r["product_id"] for r in b2["comparison"]["comparison_table"]] == ["PROD-M4", "PROD-M2", "PROD-M3"]
+            assert "Phone Four TopRated" in b2["answer"]
+
+            # Turn 3: Non-rating "Compare 2 of them" preserves existing slice order [PROD-M1, PROD-M2]
+            _SESSIONS[sid].recent_product_ids = ["PROD-M1", "PROD-M2", "PROD-M3", "PROD-M4"]
+            t3 = test_client.post(
+                "/api/v1/shopping-agent/chat",
+                headers=_headers("USR_MT_CUST", "customer"),
+                json={"message": "Compare 2 of them", "session_id": sid},
+            )
+            assert t3.status_code == 200
+            b3 = t3.json()
+            assert [p["product_id"] for p in b3["products"]] == ["PROD-M1", "PROD-M2"]
+    finally:
+        app.dependency_overrides.clear()
+        db.close()
+        Base.metadata.drop_all(bind=eng)
+
+
+def test_active_llm_comparison_extraction_and_rating_tiebreaker(monkeypatch):
+    from langchain_groq import ChatGroq
+
+    eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    Base.metadata.create_all(bind=eng)
+    db = SessionLocal()
+
+    try:
+        db.add_all([
+            AppUser(user_id="USR_TIE_CUST", full_name="Tie Cust", email="tie@local.test", password_hash="h", role="customer", is_active=True),
+            AppUser(user_id="USR_TIE_SEL", full_name="Tie Seller", email="tiesel@local.test", password_hash="h", role="seller", is_active=True),
+            Seller(seller_id="SEL-TIE", user_id="USR_TIE_SEL", store_name="Tie Store", store_type="Electronics", approval_status="approved"),
+        ])
+        # All equal rating_average (4.5) except lower P4; tie-break must use rating_count desc, then product_id asc
+        phones = [
+            ("PROD-T3", "Tie Smartphone B", "Brand", 15000.0, 10, 4.5, 100),
+            ("PROD-T2", "Tie Smartphone A", "Brand", 14000.0, 10, 4.5, 100),
+            ("PROD-T1", "Tie Smartphone TopVotes", "Brand", 16000.0, 10, 4.5, 250),
+            ("PROD-T4", "Tie Smartphone Low", "Brand", 11000.0, 10, 4.5, 20),
+            ("PROD-T5", "OverBudget Smartphone", "Brand", 25000.0, 10, 4.9, 500),
+        ]
+        for pid, name, brand, price, stock, rating, rcount in phones:
+            db.add(Product(product_id=pid, product_name=name, category="Electronics", subcategory="Smartphones", brand=brand, description=name, price=price, rating_average=rating, rating_count=rcount, stock_quantity=stock))
+            db.add(SellerProduct(seller_id="SEL-TIE", product_id=pid, sku=f"SKU-{pid}", selling_price=price, stock_quantity=stock, listing_status="active"))
+        db.commit()
+
+        def override_get_db():
+            yield db
+
+        app.dependency_overrides[get_db] = override_get_db
+        monkeypatch.setattr(settings, "SHOPPING_AGENT_ENABLED", True)
+        monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_mock_key")
+
+        def fake_active_llm(self, messages, **kwargs):
+            sys_msg = str(messages[0].content)
+            if "parameter extractor" in sys_msg.lower():
+                # Active LLM response omits limit & max_price; heuristic must still supply limit=3 & max_price=20000
+                return SimpleNamespace(
+                    content=json.dumps(
+                        {
+                            "intent": "product_comparison",
+                            "keywords": "smartphones",
+                            "category": "Electronics",
+                        }
+                    )
+                )
+            payload = json.loads(str(messages[-1].content))
+            comp = payload["verified_tool_context"]["validated_data"]["comparison"]
+            return SimpleNamespace(
+                content="Top 3: " + ", ".join(r["product_name"] for r in comp["comparison_table"])
+            )
+
+        monkeypatch.setattr(ChatGroq, "invoke", fake_active_llm)
+
+        with TestClient(app) as test_client:
+            res = test_client.post(
+                "/api/v1/shopping-agent/chat",
+                headers=_headers("USR_TIE_CUST", "customer"),
+                json={"message": "Compare top 3 smartphones under ₹20,000", "new_conversation": True},
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["intent"] == "product_comparison"
+            # Exact deterministic tie-breaker: PROD-T1 (250 votes), then PROD-T2 < PROD-T3 (both 100 votes)
+            expected_order = ["PROD-T1", "PROD-T2", "PROD-T3"]
+            assert [p["product_id"] for p in body["products"]] == expected_order
+            assert [r["product_id"] for r in body["comparison"]["comparison_table"]] == expected_order
+            assert all(p["effective_price"] <= 20000.0 for p in body["products"])
+            assert "OverBudget Smartphone" not in body["answer"]
+            assert "Tie Smartphone Low" not in body["answer"]
+    finally:
+        app.dependency_overrides.clear()
+        db.close()
+        Base.metadata.drop_all(bind=eng)

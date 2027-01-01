@@ -9,11 +9,12 @@ from sqlalchemy.orm import Session
 from app.api.v1.endpoints.products import enrich_product_response
 from app.models.customer_account import CustomerProfile, CustomerReview, ReviewText
 from app.models.logistics import Shipment
-from app.models.orders import Order, OrderItem
+from app.models.orders import Order, OrderItem, SellerOrder
 from app.models.products import Product, ProductImage, ProductKnowledge
 from app.models.sellers import Seller, SellerProduct
 from app.models.users import AppUser
 from app.services.customer_account_service import resolve_customer_ids
+from app.services.order_status_sync import derive_parent_order_status
 from app.services.phase2_rag_service import send_role_based_chat
 
 logger = logging.getLogger(__name__)
@@ -28,8 +29,8 @@ _SEARCH_STOP_WORDS = {
     "policy", "price", "prices", "product", "products", "rated", "rating",
     "ratings", "recommend", "recommendation", "recommendations", "review",
     "reviews", "rs", "inr", "search", "sell", "show", "some", "tell", "than",
-    "that", "the", "their", "these", "this", "those", "to", "top", "two",
-    "under", "below", "less", "above", "over", "vs", "versus", "want", "what",
+    "that", "the", "their", "these", "this", "those", "three", "to", "top", "two",
+    "four", "five", "under", "below", "less", "above", "over", "vs", "versus", "want", "what",
     "which", "with", "you", "your",
 }
 
@@ -562,6 +563,10 @@ def compare_products_tool(
     product_names: Optional[List[str]] = None,
     query: Optional[str] = None,
     category: Optional[str] = None,
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    min_rating: Optional[float] = None,
+    sort_by: str = "relevance",
     limit: int = 4,
 ) -> Dict[str, Any]:
     """Compares two or more products across price, brand, category, ratings, stock, and review insights."""
@@ -572,20 +577,40 @@ def compare_products_tool(
     for pid in product_ids or []:
         detail = get_product_details_tool(db, product_id=pid)
         if detail.get("found") and detail["product"]["product_id"] not in seen_ids:
-            seen_ids.add(detail["product"]["product_id"])
-            resolved_products.append(detail["product"])
+            prod = detail["product"]
+            eff = prod.get("effective_price")
+            if min_price is not None and (eff is None or eff < float(min_price)):
+                continue
+            if max_price is not None and (eff is None or eff > float(max_price)):
+                continue
+            if min_rating is not None and (prod.get("rating_average") is None or prod["rating_average"] < float(min_rating)):
+                continue
+            seen_ids.add(prod["product_id"])
+            resolved_products.append(prod)
 
     for pname in product_names or []:
         detail = get_product_details_tool(db, product_name=pname)
         if detail.get("found") and detail["product"]["product_id"] not in seen_ids:
-            seen_ids.add(detail["product"]["product_id"])
-            resolved_products.append(detail["product"])
+            prod = detail["product"]
+            eff = prod.get("effective_price")
+            if min_price is not None and (eff is None or eff < float(min_price)):
+                continue
+            if max_price is not None and (eff is None or eff > float(max_price)):
+                continue
+            if min_rating is not None and (prod.get("rating_average") is None or prod["rating_average"] < float(min_rating)):
+                continue
+            seen_ids.add(prod["product_id"])
+            resolved_products.append(prod)
 
     if len(resolved_products) < 2 and (query or category):
         search_res = search_products_tool(
             db,
             query=query or "",
             category=category,
+            min_price=min_price,
+            max_price=max_price,
+            min_rating=min_rating,
+            sort_by=sort_by,
             limit=safe_limit,
         )
         for item in search_res.get("products", []):
@@ -602,6 +627,11 @@ def compare_products_tool(
             "comparison_table": [],
             "reason": "At least two matching products are required for a comparison.",
         }
+
+    if sort_by == "rating":
+        resolved_products.sort(
+            key=lambda x: (-(x.get("rating_average") or 0.0), -(x.get("rating_count") or 0), x["product_id"])
+        )
 
     selected = resolved_products[:safe_limit]
     comparison_table: List[Dict[str, Any]] = []
@@ -761,24 +791,45 @@ def _get_customer_recent_orders(
             return True, []
 
         order_ids = [o.order_id for o in orders if o.order_id]
+        seller_orders = (
+            db.query(SellerOrder).filter(SellerOrder.order_id.in_(order_ids)).all()
+            if order_ids
+            else []
+        )
+        so_by_order: Dict[str, List[SellerOrder]] = {}
+        for so in seller_orders:
+            if so.order_id:
+                so_by_order.setdefault(so.order_id, []).append(so)
+
         shipments = (
             db.query(Shipment).filter(Shipment.order_id.in_(order_ids)).all()
             if order_ids
             else []
         )
         shipment_map: Dict[str, Shipment] = {}
+        shps_by_order: Dict[str, List[Shipment]] = {}
         for shp in shipments:
-            if shp.order_id and shp.order_id not in shipment_map:
-                shipment_map[shp.order_id] = shp
+            if shp.order_id:
+                if shp.order_id not in shipment_map:
+                    shipment_map[shp.order_id] = shp
+                shps_by_order.setdefault(shp.order_id, []).append(shp)
 
         summaries: List[Dict[str, Any]] = []
         for order in orders:
             shp = shipment_map.get(order.order_id)
+            effective_status = order.order_status
+            if not effective_status or str(effective_status).strip().lower() == "processing":
+                derived = derive_parent_order_status(
+                    seller_orders=so_by_order.get(order.order_id, []),
+                    shipments=shps_by_order.get(order.order_id, []),
+                )
+                if derived:
+                    effective_status = derived
             summaries.append(
                 {
                     "order_id": order.order_id,
                     "order_date": order.order_date,
-                    "order_status": order.order_status,
+                    "order_status": effective_status,
                     "shipping_method": order.shipping_method,
                     "final_amount": float(order.final_amount) if order.final_amount is not None else None,
                     "delivery_status": shp.delivery_status if shp else None,

@@ -14,6 +14,7 @@ from app.models.products import Product
 from app.core.deps import RoleChecker
 from app.models.users import AppUser
 from app.services.audit_service import log_audit_action
+from app.services.order_status_sync import normalize_workflow_status, sync_parent_order_status
 from app.schemas.logistics import (
     CourierPartnerResponse,
     ShipmentCreateRequest,
@@ -409,6 +410,8 @@ def create_operations_shipment(
         changed_by=f"OPERATIONS:{current_user.user_id}",
         notes=f"Shipment {shipment_id} dispatched via {courier.name} (TRK: {tracking_number})."
     ))
+    db.flush()
+    sync_parent_order_status(db, so.order_id)
 
     db.commit()
     db.refresh(shipment)
@@ -473,14 +476,20 @@ def update_operations_shipment_status(
     db.add(evt)
 
     # Sync seller order if linked
+    canonical_target = normalize_workflow_status(target_status)
     if shp.seller_order_id:
         so = db.query(SellerOrder).filter(SellerOrder.seller_order_id == shp.seller_order_id).with_for_update().first()
         if so:
             prev_status = so.status
-            if target_status == "DELIVERED":
-                so.status = "DELIVERED"
-            elif target_status in ["IN_TRANSIT", "OUT_FOR_DELIVERY"]:
-                so.status = "IN_TRANSIT"
+            if canonical_target in (
+                "READY_FOR_PICKUP",
+                "HANDED_OVER",
+                "IN_TRANSIT",
+                "OUT_FOR_DELIVERY",
+                "DELIVERED",
+                "CANCELLED",
+            ) and normalize_workflow_status(so.status) != "CANCELLED":
+                so.status = canonical_target
             so.updated_at = now
 
             db.add(SellerOrderStatusHistory(
@@ -491,13 +500,8 @@ def update_operations_shipment_status(
                 notes=payload.notes or f"Carrier scan status: {target_status}"
             ))
 
-    # Check if all seller orders for parent order are delivered
-    if target_status == "DELIVERED" and shp.order_id:
-        all_so = db.query(SellerOrder).filter(SellerOrder.order_id == shp.order_id).all()
-        if all_so and all(s.status.upper() == "DELIVERED" for s in all_so):
-            parent_order = db.query(Order).filter(Order.order_id == shp.order_id).first()
-            if parent_order:
-                parent_order.order_status = "Delivered"
+    db.flush()
+    sync_parent_order_status(db, shp.order_id)
 
     db.commit()
     db.refresh(shp)

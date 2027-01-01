@@ -37,6 +37,7 @@ import {
   formatShoppingSourceCitation,
   INITIAL_SHOPPING_SESSION_STATE,
   mapShoppingAgentError,
+  resolveDisplayProductsForMessage,
   type FriendlyShoppingError,
   type ShoppingAgentSessionState,
 } from './ShoppingAgentSessionHelper';
@@ -487,6 +488,9 @@ export const ShoppingAgentWidget: React.FC<ShoppingAgentWidgetProps> = ({
           const isUser = msg.role === 'user';
           const hasSources = !isUser && Array.isArray(msg.sources) && msg.sources.length > 0;
           const sourcesOpen = Boolean(expandedSources[msg.id]);
+          const displayProducts = isUser
+            ? []
+            : resolveDisplayProductsForMessage(msg.products || [], msg.comparison);
 
           return (
             <div key={msg.id} className={`flex flex-col space-y-1 ${isUser ? 'items-end' : 'items-start'}`}>
@@ -511,9 +515,9 @@ export const ShoppingAgentWidget: React.FC<ShoppingAgentWidgetProps> = ({
                   )}
 
                   {/* STRUCTURED PRODUCT RESULT CARDS */}
-                  {!isUser && msg.products && msg.products.length > 0 && (
+                  {!isUser && displayProducts.length > 0 && (
                     <ShoppingAgentProductCards
-                      products={msg.products}
+                      products={displayProducts}
                       onInspectProduct={onInspectProduct}
                     />
                   )}

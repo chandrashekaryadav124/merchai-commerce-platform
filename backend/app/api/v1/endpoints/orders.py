@@ -3,6 +3,7 @@ import uuid
 from typing import List, Optional
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.models.orders import Order, OrderItem, SellerOrder, SellerOrderItem, SellerOrderStatusHistory
@@ -27,6 +28,7 @@ from app.core.deps import get_current_user, RoleChecker
 from app.models.users import AppUser
 from app.services.audit_service import log_audit_action
 from app.services.customer_account_service import resolve_customer_ids
+from app.services.order_status_sync import sync_parent_order_status
 
 router = APIRouter()
 
@@ -68,15 +70,48 @@ def normalize_status(st: Optional[str]) -> str:
     }
     return mapping.get(s, s)
 
+def _resolve_shipment_for_seller_order(db: Session, so: SellerOrder) -> Optional[Shipment]:
+    """
+    Retrieves the shipment linked specifically to this SellerOrder.
+    Falls back only to an unassigned parent-level shipment (seller_order_id IS NULL)
+    with compatible seller ownership so one store's shipment never leaks to another.
+    """
+    shipment = db.query(Shipment).filter(Shipment.seller_order_id == so.seller_order_id).first()
+    if shipment:
+        return shipment
+    return (
+        db.query(Shipment)
+        .filter(
+            Shipment.order_id == so.order_id,
+            Shipment.seller_order_id.is_(None),
+            or_(Shipment.seller_id.is_(None), Shipment.seller_id == so.seller_id),
+        )
+        .first()
+    )
+
+
+def _get_approved_seller_for_user(db: Session, current_user: AppUser) -> Seller:
+    """Resolves the authenticated seller storefront and enforces approved status."""
+    seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
+    if not seller:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No registered seller storefront associated with this user account.",
+        )
+    if seller.approval_status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Seller storefront status '{seller.approval_status}' does not permit order management.",
+        )
+    return seller
+
+
 def build_seller_order_detail(db: Session, so: SellerOrder) -> SellerOrderDetailResponse:
     order = db.query(Order).filter(Order.order_id == so.order_id).first()
     seller = db.query(Seller).filter(Seller.seller_id == so.seller_id).first()
     
-    # Locate specific shipment for this seller order
-    shipment = db.query(Shipment).filter(Shipment.seller_order_id == so.seller_order_id).first()
-    if not shipment:
-        # Fallback to parent order shipment if individual not yet dispatched
-        shipment = db.query(Shipment).filter(Shipment.order_id == so.order_id).first()
+    # Locate shipment strictly scoped to this seller order
+    shipment = _resolve_shipment_for_seller_order(db, so)
 
     payment = db.query(Payment).filter(Payment.order_id == so.order_id).first()
 
@@ -350,18 +385,8 @@ def get_seller_orders(
     db: Session = Depends(get_db)
 ):
     query = db.query(SellerOrder)
-    if current_user.role == "seller":
-        seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-        if not seller:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="No registered seller storefront associated with this user account."
-            )
-        if seller.approval_status != "approved":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Seller storefront status '{seller.approval_status}' does not permit order management."
-            )
+    if (current_user.role or "").strip().lower() == "seller":
+        seller = _get_approved_seller_for_user(db, current_user)
         query = query.filter(SellerOrder.seller_id == seller.seller_id)
 
     if status_filter and status_filter.upper() != "ALL":
@@ -385,14 +410,18 @@ def get_single_seller_order(
     current_user: AppUser = Depends(RoleChecker(["seller", "operations", "admin"])),
     db: Session = Depends(get_db)
 ):
+    seller = (
+        _get_approved_seller_for_user(db, current_user)
+        if (current_user.role or "").strip().lower() == "seller"
+        else None
+    )
+
     so = db.query(SellerOrder).filter(SellerOrder.seller_order_id == seller_order_id).first()
     if not so:
         raise HTTPException(status_code=404, detail="Seller order not found.")
 
-    if current_user.role == "seller":
-        seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-        if not seller or so.seller_id != seller.seller_id:
-            raise HTTPException(status_code=403, detail="Access denied. You can only view orders for your storefront.")
+    if seller is not None and so.seller_id != seller.seller_id:
+        raise HTTPException(status_code=403, detail="Access denied. You can only view orders for your storefront.")
 
     return build_seller_order_detail(db, so)
 
@@ -403,14 +432,18 @@ def update_seller_order_status(
     current_user: AppUser = Depends(RoleChecker(["seller", "operations", "admin"])),
     db: Session = Depends(get_db)
 ):
+    seller = (
+        _get_approved_seller_for_user(db, current_user)
+        if (current_user.role or "").strip().lower() == "seller"
+        else None
+    )
+
     so = db.query(SellerOrder).filter(SellerOrder.seller_order_id == seller_order_id).with_for_update().first()
     if not so:
         raise HTTPException(status_code=404, detail="Seller order not found.")
 
-    if current_user.role == "seller":
-        seller = db.query(Seller).filter(Seller.user_id == current_user.user_id).first()
-        if not seller or so.seller_id != seller.seller_id:
-            raise HTTPException(status_code=403, detail="Access denied. You do not own this order.")
+    if seller is not None and so.seller_id != seller.seller_id:
+        raise HTTPException(status_code=403, detail="Access denied. You do not own this order.")
 
     current_norm = normalize_status(so.status)
     target_norm = payload.new_status.strip().upper()
@@ -479,6 +512,8 @@ def update_seller_order_status(
         notes=payload.notes or f"Status updated to {target_norm}"
     )
     db.add(history_entry)
+    db.flush()
+    sync_parent_order_status(db, so.order_id)
 
     db.commit()
     db.refresh(so)
@@ -524,10 +559,8 @@ def get_customer_order_tracking(
         seller = db.query(Seller).filter(Seller.seller_id == so.seller_id).first()
         store_name = seller.store_name if seller else so.seller_id
 
-        # Find shipment linked to this seller order
-        shipment = db.query(Shipment).filter(Shipment.seller_order_id == so.seller_order_id).first()
-        if not shipment:
-            shipment = db.query(Shipment).filter(Shipment.order_id == so.order_id).first()
+        # Find shipment strictly scoped to this seller order
+        shipment = _resolve_shipment_for_seller_order(db, so)
 
         # Tracking events
         events_list = []

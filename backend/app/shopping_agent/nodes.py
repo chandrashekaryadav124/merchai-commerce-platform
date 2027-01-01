@@ -59,6 +59,26 @@ def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
 
 
 _PRICE_NUMBER_PATTERN = r"\d+(?:,\d+)*(?:\.\d+)?"
+_COUNT_WORD_MAP = {"two": 2, "three": 3, "four": 4, "five": 5}
+
+
+def _extract_requested_limit(low_message: str) -> Optional[int]:
+    """Extracts bounded result/comparison counts from prompts like 'top 3 smartphones'."""
+    if not low_message:
+        return None
+    m_num = re.search(
+        r"\b(?:top|best|first|compare)\s+(?:the\s+)?(two|three|four|five|\d{1,2})\b",
+        low_message,
+    )
+    if not m_num:
+        m_num = re.search(r"\b(two|three|four|five|\d{1,2})\s+(?:top|best)\b", low_message)
+    if not m_num:
+        return None
+    token = m_num.group(1).lower()
+    value = _COUNT_WORD_MAP.get(token) if token in _COUNT_WORD_MAP else int(token)
+    if 1 <= value <= 10:
+        return value
+    return None
 
 
 def _parse_numeric_amount(raw_value: Any) -> Optional[float]:
@@ -120,6 +140,12 @@ def _heuristic_extract_intent(message: str, context: Dict[str, Any]) -> Dict[str
     if any(phrase in low for phrase in ("good rating", "good ratings", "high rating", "highly rated", "top rated")):
         min_rating = 4.0
 
+    requested_limit = _extract_requested_limit(low)
+    wants_rating_sort = bool(
+        min_rating is not None
+        or re.search(r"\b(top|best|highest[- ]rated|top[- ]rated)\b", low)
+    )
+
     # Intent rules
     if any(k in low for k in ("return policy", "delivery policy", "shipping policy", "refund policy", "cancellation policy", "policy", "faq", "track my order", "where is my order", "my order status")):
         intent = "policy_and_orders_rag"
@@ -138,7 +164,7 @@ def _heuristic_extract_intent(message: str, context: Dict[str, Any]) -> Dict[str
 
     # Parse compare product names like "compare X and Y" or "X vs Y"
     product_names: List[str] = []
-    if intent == "product_comparison":
+    if intent == "product_comparison" and not has_category_compare:
         m_vs = re.search(r"compare\s+(.+?)\s+(?:and|vs|versus|with)\s+(.+?)(?:[?.!]|$)", message, re.IGNORECASE)
         if m_vs:
             product_names = [m_vs.group(1).strip(), m_vs.group(2).strip()]
@@ -151,6 +177,8 @@ def _heuristic_extract_intent(message: str, context: Dict[str, Any]) -> Dict[str
         "max_price": max_price,
         "min_price": min_price,
         "min_rating": min_rating,
+        "limit": requested_limit,
+        "sort_by": "rating" if wants_rating_sort else "relevance",
         "product_ids": explicit_ids,
         "product_names": product_names,
     }
@@ -192,6 +220,10 @@ def intent_detection_node(state: ShoppingAgentState, config: RunnableConfig) -> 
                 parsed_num = _parse_numeric_amount(parsed.get(num_key))
                 if parsed_num is not None and extracted.get(num_key) is None:
                     extracted[num_key] = parsed_num
+            if extracted.get("limit") is None:
+                parsed_limit = _parse_numeric_amount(parsed.get("limit"))
+                if parsed_limit is not None and 1 <= int(parsed_limit) <= 10:
+                    extracted["limit"] = int(parsed_limit)
             for list_key in ("product_ids", "product_names"):
                 val = parsed.get(list_key)
                 if isinstance(val, list):
@@ -266,7 +298,12 @@ def tool_execution_node(state: ShoppingAgentState, config: RunnableConfig) -> Di
                 search_cat = params.get("category")
                 search_brand = params.get("brand")
                 search_query = params.get("keywords") or message
-                search_sort = "rating" if params.get("min_rating") else "relevance"
+                search_sort = (
+                    "rating"
+                    if (params.get("min_rating") or params.get("sort_by") == "rating")
+                    else "relevance"
+                )
+                search_limit = int(params.get("limit") or 8)
                 max_price = params.get("max_price")
 
                 if state.get("intent") == "personalized_recommendation":
@@ -289,6 +326,7 @@ def tool_execution_node(state: ShoppingAgentState, config: RunnableConfig) -> Di
                     max_price=max_price,
                     min_rating=params.get("min_rating"),
                     sort_by=search_sort,
+                    limit=search_limit,
                 )
                 tools_used.append(tool_name)
 
@@ -315,13 +353,29 @@ def tool_execution_node(state: ShoppingAgentState, config: RunnableConfig) -> Di
                 tools_used.append(tool_name)
 
             elif tool_name == "compare_products_tool":
-                cmp_pids = pids if pids else (recent_pids[:2] if (not pnames and len(recent_pids) >= 2 and referential_followup) else [])
+                cmp_limit = max(2, min(int(params.get("limit") or 4), 5))
+                cmp_sort = (
+                    "rating"
+                    if (params.get("min_rating") or params.get("sort_by") == "rating")
+                    else "relevance"
+                )
+                if pids:
+                    cmp_pids = pids
+                elif not pnames and len(recent_pids) >= 2 and referential_followup:
+                    cmp_pids = list(recent_pids) if cmp_sort == "rating" else recent_pids[:cmp_limit]
+                else:
+                    cmp_pids = []
                 tool_results[tool_name] = compare_products_tool(
                     db=runtime.db,
                     product_ids=cmp_pids,
                     product_names=pnames,
                     query=params.get("keywords") or message,
                     category=params.get("category"),
+                    min_price=params.get("min_price"),
+                    max_price=params.get("max_price"),
+                    min_rating=params.get("min_rating"),
+                    sort_by=cmp_sort,
+                    limit=cmp_limit,
                 )
                 tools_used.append(tool_name)
 

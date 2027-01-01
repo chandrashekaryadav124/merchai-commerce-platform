@@ -448,3 +448,175 @@ def test_langgraph_workflow_policy_rag_and_tool_failure_resilience(client, monke
     assert fail_body["status"] == "degraded"
     assert "SELECT *" not in fail_body["answer"]
     assert "gsk_test_mock_key" not in str(fail_body)
+
+
+@pytest.mark.parametrize(
+    "message,expected_max,expected_min",
+    [
+        ("smartphones under ₹20,000", 20000.0, None),
+        ("smartphones under 20,000", 20000.0, None),
+        ("laptops under 150,000", 150000.0, None),
+        ("laptops below ₹1,50,000", 150000.0, None),
+        ("smartphones under ₹20000", 20000.0, None),
+        ("smartphones under Rs. 20000", 20000.0, None),
+        ("smartphones under 20000", 20000.0, None),
+        ("smartphones below 15000", 15000.0, None),
+        ("phones above ₹10,000 and under ₹20,000", 20000.0, 10000.0),
+    ],
+)
+def test_heuristic_price_extraction_supports_commas_and_plain_numbers(
+    message, expected_max, expected_min
+):
+    from app.shopping_agent.nodes import _heuristic_extract_intent
+
+    extracted = _heuristic_extract_intent(message, {})
+    assert extracted["intent"] == "product_search"
+    assert extracted["max_price"] == expected_max
+    assert extracted["min_price"] == expected_min
+
+
+def test_intent_detection_heuristic_precedence_over_conflicting_llm_price(monkeypatch):
+    from langchain_groq import ChatGroq
+    from app.shopping_agent.nodes import intent_detection_node
+
+    monkeypatch.setattr(settings, "SHOPPING_AGENT_ENABLED", True)
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_mock_key")
+
+    # Heuristic parses 20000.0 from "smartphones under ₹20,000"; conflicting LLM max_price must not overwrite it.
+    def fake_conflicting_invoke(self, messages, **kwargs):
+        return SimpleNamespace(
+            content=json.dumps(
+                {
+                    "intent": "product_search",
+                    "keywords": "smartphones",
+                    "category": "Electronics",
+                    "max_price": 20,
+                    "min_price": True,
+                }
+            )
+        )
+
+    monkeypatch.setattr(ChatGroq, "invoke", fake_conflicting_invoke)
+    res_conflict = intent_detection_node(
+        {"message": "smartphones under ₹20,000", "context": {}},
+        {"configurable": {"runtime": SimpleNamespace()}},
+    )
+    assert res_conflict["intent"] == "product_search"
+    assert res_conflict["extracted_params"]["max_price"] == 20000.0
+    assert res_conflict["extracted_params"]["min_price"] is None
+
+    # When heuristic returns None, LLM comma-formatted string price still parses cleanly.
+    def fake_string_price_invoke(self, messages, **kwargs):
+        return SimpleNamespace(
+            content=json.dumps(
+                {
+                    "intent": "product_search",
+                    "keywords": "smartphones",
+                    "max_price": "20,000",
+                }
+            )
+        )
+
+    monkeypatch.setattr(ChatGroq, "invoke", fake_string_price_invoke)
+    res_fallback = intent_detection_node(
+        {"message": "Find smartphones around ₹20,000", "context": {}},
+        {"configurable": {"runtime": SimpleNamespace()}},
+    )
+    assert res_fallback["extracted_params"]["max_price"] == 20000.0
+
+
+def test_shopping_agent_returns_four_smartphones_under_20000_with_comma_price(monkeypatch):
+    from langchain_groq import ChatGroq
+
+    eng = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    Base.metadata.create_all(bind=eng)
+    db = SessionLocal()
+
+    try:
+        db.add_all([
+            AppUser(user_id="USR_CUST", full_name="Test Customer", email="cust@local.test", password_hash="h", role="customer", is_active=True),
+            AppUser(user_id="USR_SEL2", full_name="Seller Two", email="sel2@local.test", password_hash="h", role="seller", is_active=True),
+            Seller(seller_id="SEL-002", user_id="USR_SEL2", store_name="Electronics & Mobile Hub", store_type="Electronics", approval_status="approved"),
+        ])
+
+        catalog_phones = [
+            ("PROD10179", "Chander Compact Smartphone", "Chander", 3910.0, 1540, 5.0),
+            ("PROD10113", "Nagy, Essential Smartphone", "Nagy,", 10530.0, 1810, 4.1),
+            ("PROD10492", "Khatri-Bhardwaj Pro Smartphone", "Khatri-Bhardwaj", 14700.0, 1994, 3.8),
+            ("PROD10102", "Brar Classic Smartphone", "Brar", 15260.0, 2250, 3.7),
+            ("PROD10421", "Mody-Kari Basic Smartphone", "Mody-Kari", 44430.0, 1063, 4.4),
+            ("PROD10501", "Loke, Deluxe Smartphone", "Loke,", 45990.0, 696, 3.3),
+            ("PROD10128", "Choudhury, Smart Smartphone", "Choudhury,", 51760.0, 2908, 3.3),
+            ("PROD10058", "Konda, Basic Smartphone", "Konda,", 73700.0, 2583, 3.7),
+        ]
+        for pid, name, brand, price, stock, rating in catalog_phones:
+            db.add(
+                Product(
+                    product_id=pid,
+                    product_name=name,
+                    category="Electronics",
+                    subcategory="Smartphones",
+                    brand=brand,
+                    description=f"{name} in Electronics",
+                    price=price,
+                    rating_average=rating,
+                    rating_count=50,
+                    stock_quantity=stock,
+                )
+            )
+            db.add(
+                SellerProduct(
+                    seller_id="SEL-002",
+                    product_id=pid,
+                    sku=f"SKU-{pid}",
+                    selling_price=price,
+                    stock_quantity=stock,
+                    listing_status="active",
+                )
+            )
+        db.commit()
+
+        def override_get_db():
+            yield db
+
+        app.dependency_overrides[get_db] = override_get_db
+        monkeypatch.setattr(settings, "SHOPPING_AGENT_ENABLED", True)
+        monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_mock_key")
+
+        call_count = {"n": 0}
+
+        def fake_invoke(self, messages, **kwargs):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                # Even if LLM omitted max_price, heuristic ₹20,000 -> 20000.0 filters accurately
+                return SimpleNamespace(
+                    content=json.dumps({"intent": "product_search", "keywords": "smartphones"})
+                )
+            return SimpleNamespace(content="Here are the 4 smartphones under ₹20,000.")
+
+        monkeypatch.setattr(ChatGroq, "invoke", fake_invoke)
+
+        with TestClient(app) as test_client:
+            res = test_client.post(
+                "/api/v1/shopping-agent/chat",
+                headers=_headers("USR_CUST", "customer"),
+                json={"message": "smartphones under ₹20,000"},
+            )
+
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "ok"
+        assert body["intent"] == "product_search"
+        assert "search_products_tool" in body["tools_used"]
+        returned_ids = {p["product_id"] for p in body["products"]}
+        assert returned_ids == {"PROD10179", "PROD10113", "PROD10492", "PROD10102"}
+        assert all(p["effective_price"] <= 20000.0 for p in body["products"])
+    finally:
+        app.dependency_overrides.clear()
+        db.close()
+        Base.metadata.drop_all(bind=eng)

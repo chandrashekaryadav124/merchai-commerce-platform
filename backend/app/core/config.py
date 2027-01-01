@@ -139,7 +139,7 @@ class Settings(BaseModel):
         "PHASE2_RAG_BASE_URL",
         "http://127.0.0.1:8000"
     ).strip().rstrip("/")
-    PHASE2_RAG_TIMEOUT_SECONDS: float = float(os.getenv("PHASE2_RAG_TIMEOUT_SECONDS", "30.0"))
+    PHASE2_RAG_TIMEOUT_SECONDS: float = float(os.getenv("PHASE2_RAG_TIMEOUT_SECONDS", "65.0"))
 
     # Phase 1 LangGraph AI Shopping Agent (Groq via ChatGroq)
     GROQ_API_KEY: str = Field(default_factory=lambda: os.getenv("GROQ_API_KEY", "").strip())
